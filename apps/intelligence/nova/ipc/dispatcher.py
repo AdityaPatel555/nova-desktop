@@ -47,6 +47,16 @@ from nova.ipc.protocol import (
     SettingsUpdateParams,
     ShutdownParams,
     ShutdownResult,
+    VoiceAudioTestParams,
+    VoiceInputConfigureParams,
+    VoiceOutputConfigureParams,
+    VoiceRecordingCancelParams,
+    VoiceRecordingStartParams,
+    VoiceRecordingStopParams,
+    VoiceSpeechSpeakParams,
+    VoiceSpeechStopParams,
+    VoiceTranscriptionCancelParams,
+    VoiceWakeWordConfigureParams,
     WorkspaceSyncRootsParams,
 )
 from nova.models.ollama import OllamaProvider, check_ollama_availability
@@ -56,6 +66,12 @@ from nova.storage.agent_ledger import AgentLedgerRepository, TaskNotFoundError
 from nova.storage.database import DatabaseUnavailableError
 from nova.storage.keyring_dpapi import EncryptionKeyError
 from nova.storage.repository import ConversationNotFoundError, NovaRepository
+from nova.voice.audio_devices import AudioDeviceError
+from nova.voice.service import VoiceService
+from nova.voice.state_machine import VoiceTransitionError
+from nova.voice.stt import SttError
+from nova.voice.tts import TtsError
+from nova.voice.wake_word import WakeWordUnavailableError
 
 logger = logging.getLogger("nova.ipc")
 
@@ -86,6 +102,18 @@ SUPPORTED_METHODS = [
     "tools.list",
     "workspace.sync_roots",
     "workspace.get_roots",
+    "voice.devices.list",
+    "voice.input.configure",
+    "voice.output.configure",
+    "voice.recording.start",
+    "voice.recording.stop",
+    "voice.recording.cancel",
+    "voice.transcription.cancel",
+    "voice.speech.speak",
+    "voice.speech.stop",
+    "voice.wake_word.configure",
+    "voice.status.get",
+    "voice.audio.test",
 ]
 
 METHOD_ALIASES = {
@@ -108,6 +136,7 @@ class IpcDispatcher:
         db_error: tuple[str, str] | None = None,
         start_monotonic: float | None = None,
         use_host_broker: bool = False,
+        voice_service: VoiceService | None = None,
     ) -> None:
         self._emit_event = emit_event
         self._ollama_checker = ollama_checker
@@ -139,6 +168,16 @@ class IpcDispatcher:
             if self._repo is not None and self._ledger is not None
             else None
         )
+        self._voice_service: VoiceService | None = voice_service or (
+            VoiceService(
+                repo=self._repo,
+                emit_event=self._emit_chat_event,
+                chat_service=self._chat_service,
+                agent_engine=self._agent_engine,
+            )
+            if self._repo is not None and self._chat_service is not None and self._agent_engine is not None
+            else None
+        )
 
     def set_storage_error(self, code: str, message: str) -> None:
         self._db_error = (code, message)
@@ -149,7 +188,20 @@ class IpcDispatcher:
         payload: dict[str, Any],
         correlation_id: str | None,
     ) -> EventEnvelope:
-        return self.emit(event, payload, correlation_id=correlation_id)
+        env = self.emit(event, payload, correlation_id=correlation_id)
+        if self._voice_service is not None and event in (
+            "conversation.completed",
+            "conversation.failed",
+            "conversation.cancelled",
+            "task.completed",
+            "task.failed",
+            "task.cancelled",
+        ):
+            try:
+                self._voice_service.handle_service_event_for_voice(event, payload, correlation_id)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Voice terminal bridge failed for %s: %s", event, exc)
+        return env
 
     def next_sequence(self) -> int:
         with self._seq_lock:
@@ -175,6 +227,8 @@ class IpcDispatcher:
         return envelope
 
     def shutdown_services(self) -> None:
+        if self._voice_service is not None:
+            self._voice_service.shutdown_and_wait()
         if self._chat_service is not None:
             self._chat_service.cancel_all_and_wait()
         if self._agent_engine is not None:
@@ -218,6 +272,18 @@ class IpcDispatcher:
             "tools.list": self._handle_tools_list,
             "workspace.sync_roots": self._handle_workspace_sync_roots,
             "workspace.get_roots": self._handle_workspace_get_roots,
+            "voice.devices.list": self._handle_voice_devices_list,
+            "voice.input.configure": self._handle_voice_input_configure,
+            "voice.output.configure": self._handle_voice_output_configure,
+            "voice.recording.start": self._handle_voice_recording_start,
+            "voice.recording.stop": self._handle_voice_recording_stop,
+            "voice.recording.cancel": self._handle_voice_recording_cancel,
+            "voice.transcription.cancel": self._handle_voice_transcription_cancel,
+            "voice.speech.speak": self._handle_voice_speech_speak,
+            "voice.speech.stop": self._handle_voice_speech_stop,
+            "voice.wake_word.configure": self._handle_voice_wake_word_configure,
+            "voice.status.get": self._handle_voice_status_get,
+            "voice.audio.test": self._handle_voice_audio_test,
         }
 
         handler = handlers.get(canonical_method)
@@ -298,6 +364,57 @@ class IpcDispatcher:
                     retryable=False,
                 ),
             )
+        except WakeWordUnavailableError as exc:
+            return ErrorEnvelope(
+                id=request.id,
+                error=ErrorDetail(
+                    code=ErrorCode.WAKE_WORD_UNAVAILABLE,
+                    message=str(exc),
+                    retryable=False,
+                ),
+            )
+        except AudioDeviceError as exc:
+            return ErrorEnvelope(
+                id=request.id,
+                error=ErrorDetail(
+                    code=ErrorCode.AUDIO_DEVICE_ERROR,
+                    message=str(exc),
+                    retryable=True,
+                ),
+            )
+        except SttError as exc:
+            return ErrorEnvelope(
+                id=request.id,
+                error=ErrorDetail(
+                    code=ErrorCode.STT_FAILED,
+                    message=str(exc),
+                    retryable=True,
+                ),
+            )
+        except TtsError as exc:
+            return ErrorEnvelope(
+                id=request.id,
+                error=ErrorDetail(
+                    code=ErrorCode.TTS_FAILED,
+                    message=str(exc),
+                    retryable=True,
+                ),
+            )
+        except VoiceTransitionError as exc:
+            msg = str(exc)
+            code = (
+                ErrorCode.EMERGENCY_STOP_ACTIVE
+                if "emergency stop" in msg.lower()
+                else ErrorCode.RECORDING_ACTIVE
+                if "already active" in msg.lower()
+                else ErrorCode.MICROPHONE_DISABLED
+                if "disabled" in msg.lower()
+                else ErrorCode.INVALID_PARAMS
+            )
+            return ErrorEnvelope(
+                id=request.id,
+                error=ErrorDetail(code=code, message=msg, retryable=False),
+            )
         except EncryptionKeyError as exc:
             return ErrorEnvelope(
                 id=request.id,
@@ -362,6 +479,11 @@ class IpcDispatcher:
         assert self._agent_engine is not None
         return self._agent_engine
 
+    def _require_voice_service(self) -> VoiceService:
+        self._require_repo()
+        assert self._voice_service is not None
+        return self._voice_service
+
     def _check_ollama(self) -> OllamaStatus:
         if self._ollama_checker is not None:
             return self._ollama_checker()
@@ -395,6 +517,7 @@ class IpcDispatcher:
                 "ollama-streaming-chat",
                 "sqlcipher-dpapi-storage",
                 "agent-autonomous-execution",
+                "voice-local-stt-tts",
             ],
             methods=list(SUPPORTED_METHODS),
         )
@@ -581,6 +704,8 @@ class IpcDispatcher:
         params = AgentEmergencyStopParams.model_validate(request.params)
         engine = self._require_agent_engine()
         cancelled_tasks = engine.set_emergency_stop(params.active, reason=params.reason)
+        if self._voice_service is not None:
+            self._voice_service.on_emergency_stop(params.active, correlation_id=request.id)
         return {
             "active": engine.emergency_stop_active,
             "cancelled_tasks": cancelled_tasks,
@@ -599,3 +724,86 @@ class IpcDispatcher:
     def _handle_workspace_get_roots(self, _request: RequestEnvelope) -> dict[str, Any]:
         engine = self._require_agent_engine()
         return {"roots": engine.get_approved_roots()}
+
+    def _handle_voice_devices_list(self, request: RequestEnvelope) -> dict[str, Any]:
+        return self._require_voice_service().list_devices(correlation_id=request.id)
+
+    def _handle_voice_input_configure(self, request: RequestEnvelope) -> dict[str, Any]:
+        params = VoiceInputConfigureParams.model_validate(request.params)
+        return self._require_voice_service().configure_input(
+            params.model_dump(exclude_unset=True), correlation_id=request.id
+        )
+
+    def _handle_voice_output_configure(self, request: RequestEnvelope) -> dict[str, Any]:
+        params = VoiceOutputConfigureParams.model_validate(request.params)
+        return self._require_voice_service().configure_output(
+            params.model_dump(exclude_unset=True), correlation_id=request.id
+        )
+
+    def _handle_voice_recording_start(self, request: RequestEnvelope) -> dict[str, Any]:
+        params = VoiceRecordingStartParams.model_validate(request.params)
+        return self._require_voice_service().start_recording(
+            mode=params.mode,
+            route=params.route,
+            auto_submit=params.auto_submit,
+            conversation_id=params.conversation_id,
+            thinking_enabled=params.thinking_enabled,
+            correlation_id=request.id,
+        )
+
+    def _handle_voice_recording_stop(self, request: RequestEnvelope) -> dict[str, Any]:
+        params = VoiceRecordingStopParams.model_validate(request.params)
+        return self._require_voice_service().stop_recording(
+            recording_id=params.recording_id,
+            correlation_id=request.id,
+        )
+
+    def _handle_voice_recording_cancel(self, request: RequestEnvelope) -> dict[str, Any]:
+        params = VoiceRecordingCancelParams.model_validate(request.params)
+        return self._require_voice_service().cancel_recording(
+            reason=params.reason,
+            correlation_id=request.id,
+        )
+
+    def _handle_voice_transcription_cancel(self, request: RequestEnvelope) -> dict[str, Any]:
+        params = VoiceTranscriptionCancelParams.model_validate(request.params)
+        return self._require_voice_service().cancel_transcription(
+            reason=params.reason,
+            correlation_id=request.id,
+        )
+
+    def _handle_voice_speech_speak(self, request: RequestEnvelope) -> dict[str, Any]:
+        params = VoiceSpeechSpeakParams.model_validate(request.params)
+        return self._require_voice_service().speak_text(
+            text=params.text,
+            voice=params.voice,
+            speed=params.speed,
+            interrupt_existing=params.interrupt_existing,
+            correlation_id=request.id,
+        )
+
+    def _handle_voice_speech_stop(self, request: RequestEnvelope) -> dict[str, Any]:
+        params = VoiceSpeechStopParams.model_validate(request.params)
+        return self._require_voice_service().stop_speech(
+            reason=params.reason,
+            correlation_id=request.id,
+        )
+
+    def _handle_voice_wake_word_configure(self, request: RequestEnvelope) -> dict[str, Any]:
+        params = VoiceWakeWordConfigureParams.model_validate(request.params)
+        return self._require_voice_service().configure_wake_word(
+            enabled=params.enabled,
+            model_path=params.model_path,
+            correlation_id=request.id,
+        )
+
+    def _handle_voice_status_get(self, _request: RequestEnvelope) -> dict[str, Any]:
+        return self._require_voice_service().get_status()
+
+    def _handle_voice_audio_test(self, request: RequestEnvelope) -> dict[str, Any]:
+        params = VoiceAudioTestParams.model_validate(request.params)
+        return self._require_voice_service().test_audio(
+            action=params.action,
+            text=params.text,
+            duration_ms=params.duration_ms,
+        )

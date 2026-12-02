@@ -14,7 +14,7 @@ def test_server_loop_handles_ready_echo_malformed_oversized_and_shutdown(tmp_pat
         b'{"protocol_version":"1.0","id":"r1","method":"system.handshake","params":{}}\n',
         b"{bad json\n",
         b'{"protocol_version":"1.0","id":"r2","method":"agent.echo","params":{"message":"hello world","emit_event":true}}\n',
-        b'{"protocol_version":"1.0","id":"r_big","method":"agent.echo","params":{"message":"' + b"x" * 1200 + b'"}}\n',
+        b'{"protocol_version":"1.0","id":"r_big","method":"agent.echo","params":{"message":"' + b"x" * 4500 + b'"}}\n',
         b'{"protocol_version":"1.0","id":"r3","method":"system.shutdown","params":{"reason":"test_done"}}\n',
     ]
     stdin = io.BytesIO(b"".join(lines))
@@ -23,7 +23,7 @@ def test_server_loop_handles_ready_echo_malformed_oversized_and_shutdown(tmp_pat
     server = StdioIpcServer(
         stdin=stdin,
         stdout=stdout,
-        max_message_bytes=1024,
+        max_message_bytes=4096,
         db_path=tmp_path / "srv.db",
         key_hex_override="c" * 64,
     )
