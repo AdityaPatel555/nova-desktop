@@ -1,0 +1,113 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://nova.local/schemas/ipc-methods-v1.0.json",
+  "title": "NOVA IPC M1 Methods v1.0",
+  "type": "object",
+  "$defs": {
+    "HandshakeParams": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "client_name": { "type": "string", "default": "nova-desktop" },
+        "client_version": { "type": "string", "default": "0.1.0" },
+        "supported_versions": {
+          "type": "array",
+          "items": { "type": "string" },
+          "default": ["1.0"]
+        }
+      }
+    },
+    "HandshakeResult": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "protocol_version",
+        "service_name",
+        "service_version",
+        "python_version",
+        "pid",
+        "capabilities",
+        "methods"
+      ],
+      "properties": {
+        "protocol_version": { "type": "string" },
+        "service_name": { "type": "string" },
+        "service_version": { "type": "string" },
+        "python_version": { "type": "string" },
+        "pid": { "type": "integer" },
+        "capabilities": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "methods": {
+          "type": "array",
+          "items": { "type": "string" }
+        }
+      }
+    },
+    "OllamaStatus": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["reachable", "base_url", "target_model", "target_model_installed", "installed_models"],
+      "properties": {
+        "reachable": { "type": "boolean" },
+        "base_url": { "type": "string" },
+        "target_model": { "type": "string" },
+        "target_model_installed": { "type": "boolean" },
+        "installed_models": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "error": { "type": ["string", "null"] }
+      }
+    },
+    "HealthResult": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["status", "protocol_version", "pid", "uptime_seconds", "ollama"],
+      "properties": {
+        "status": { "type": "string", "enum": ["healthy", "degraded"] },
+        "protocol_version": { "type": "string" },
+        "pid": { "type": "integer" },
+        "uptime_seconds": { "type": "number", "minimum": 0 },
+        "ollama": { "$ref": "#/$defs/OllamaStatus" }
+      }
+    },
+    "EchoParams": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["message"],
+      "properties": {
+        "message": { "type": "string", "minLength": 1, "maxLength": 16384 },
+        "emit_event": { "type": "boolean", "default": true }
+      }
+    },
+    "EchoResult": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["echo", "correlation_id", "received_at", "pid"],
+      "properties": {
+        "echo": { "type": "string" },
+        "correlation_id": { "type": "string" },
+        "received_at": { "type": "string" },
+        "pid": { "type": "integer" }
+      }
+    },
+    "ShutdownParams": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "reason": { "type": "string", "default": "host_requested" }
+      }
+    },
+    "ShutdownResult": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["accepted", "reason"],
+      "properties": {
+        "accepted": { "type": "boolean" },
+        "reason": { "type": "string" }
+      }
+    }
+  }
+}

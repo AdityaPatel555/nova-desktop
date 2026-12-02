@@ -1,0 +1,11 @@
+{"protocol_version":"1.0","event":"service.ready","sequence":1,"correlation_id":null,"payload":{"service_name":"nova-intelligence","service_version":"0.1.0","pid":12345}}
+{"protocol_version":"1.0","id":"req_001","method":"system.handshake","params":{"client_name":"nova-desktop","client_version":"0.1.0","supported_versions":["1.0"]}}
+{"protocol_version":"1.0","id":"req_001","result":{"protocol_version":"1.0","service_name":"nova-intelligence","service_version":"0.1.0","python_version":"3.13.14","pid":12345,"capabilities":["ipc-ndjson-v1","ollama-health-check"],"methods":["system.handshake","system.health","agent.echo","system.shutdown"]}}
+{"protocol_version":"1.0","id":"req_002","method":"system.health","params":{}}
+{"protocol_version":"1.0","id":"req_002","result":{"status":"healthy","protocol_version":"1.0","pid":12345,"uptime_seconds":0.42,"ollama":{"reachable":true,"base_url":"http://127.0.0.1:11434","target_model":"qwen3.5:9b","target_model_installed":true,"installed_models":["qwen3.5:9b","gemma3:4b"],"error":null}}}
+{"protocol_version":"1.0","id":"req_003","method":"agent.echo","params":{"message":"Hello NOVA","emit_event":true}}
+{"protocol_version":"1.0","event":"agent.event","sequence":2,"correlation_id":"req_003","payload":{"kind":"echo.received","message":"Hello NOVA"}}
+{"protocol_version":"1.0","id":"req_003","result":{"echo":"Hello NOVA","correlation_id":"req_003","received_at":"2026-12-02T07:06:00Z","pid":12345}}
+{"protocol_version":"1.0","id":"req_004","method":"system.shutdown","params":{"reason":"app_exit"}}
+{"protocol_version":"1.0","event":"service.shutting_down","sequence":3,"correlation_id":"req_004","payload":{"reason":"app_exit"}}
+{"protocol_version":"1.0","id":"req_004","result":{"accepted":true,"reason":"app_exit"}}
