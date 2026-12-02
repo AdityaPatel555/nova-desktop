@@ -3,7 +3,7 @@ use serde_json::Value;
 
 use crate::error::NovaError;
 
-pub const PROTOCOL_VERSION: &str = "1.0";
+pub const PROTOCOL_VERSION: &str = "1.1";
 pub const PROTOCOL_MAJOR: u64 = 1;
 pub const MAX_MESSAGE_BYTES: usize = 1_048_576; // 1 MiB
 
@@ -129,6 +129,112 @@ pub struct EchoResult {
 pub struct ShutdownResult {
     pub accepted: bool,
     pub reason: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ConversationSummary {
+    pub id: String,
+    pub title: String,
+    pub created_at: String,
+    pub updated_at: String,
+    pub model: String,
+    pub provider: String,
+    pub thinking_enabled: bool,
+    pub message_count: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MessageRecord {
+    pub id: String,
+    pub conversation_id: String,
+    pub role: String,
+    pub content: String,
+    pub created_at: String,
+    pub status: String,
+    pub prompt_tokens: Option<u64>,
+    pub completion_tokens: Option<u64>,
+    pub total_duration_ms: Option<f64>,
+    pub model: Option<String>,
+    pub error_message: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ConversationListResponse {
+    pub conversations: Vec<ConversationSummary>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ConversationSingleResponse {
+    pub conversation: ConversationSummary,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ConversationDetailResponse {
+    pub conversation: ConversationSummary,
+    pub messages: Vec<MessageRecord>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ConversationDeleteResponse {
+    pub deleted: bool,
+    pub conversation_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SubmitConversationResponse {
+    pub accepted: bool,
+    pub session_id: String,
+    pub conversation_id: String,
+    pub conversation_created: bool,
+    pub conversation: ConversationSummary,
+    pub user_message: MessageRecord,
+    pub assistant_message: MessageRecord,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CancelConversationResponse {
+    pub cancelled: bool,
+    pub session_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ModelSettings {
+    pub provider: String,
+    pub model: String,
+    pub host: String,
+    pub context_length: u32,
+    pub keep_alive: String,
+    pub temperature: f64,
+    pub thinking_enabled: bool,
+    pub system_prompt: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SettingsResponse {
+    pub settings: ModelSettings,
+    pub ollama: OllamaStatus,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SettingsUpdateResponse {
+    pub settings: ModelSettings,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ModelInspection {
+    pub model: String,
+    pub family: Option<String>,
+    pub parameter_size: Option<String>,
+    pub quantization_level: Option<String>,
+    pub capabilities: Vec<String>,
+    pub declared_context_length: Option<u64>,
+    pub license_hint: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ModelInspectResponse {
+    pub ollama: OllamaStatus,
+    pub model_info: Option<ModelInspection>,
 }
 
 pub fn check_protocol_version(version: &str) -> Result<(), NovaError> {

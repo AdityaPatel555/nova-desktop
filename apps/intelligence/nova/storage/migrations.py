@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from datetime import datetime, timezone
 from typing import Any
 
@@ -121,14 +122,16 @@ def apply_migrations(conn: Any) -> list[int]:
                 conn.execute(stmt)
             if version == 1:
                 now = datetime.now(timezone.utc).isoformat()
+                default_host = os.getenv("NOVA_OLLAMA_BASE_URL", "http://localhost:11434").rstrip("/")
+                default_model = os.getenv("NOVA_OLLAMA_MODEL", "qwen3.5:9b")
                 conn.execute(
                     """
                     INSERT OR IGNORE INTO model_preferences (
                         id, provider, model, host, context_length, keep_alive,
                         temperature, thinking_enabled, system_prompt, updated_at
-                    ) VALUES (1, 'ollama', 'qwen3.5:9b', 'http://localhost:11434', 4096, '2m', 0.7, 0, ?, ?);
+                    ) VALUES (1, 'ollama', ?, ?, 4096, '2m', 0.7, 0, ?, ?);
                     """,
-                    (DEFAULT_SYSTEM_PROMPT, now),
+                    (default_model, default_host, DEFAULT_SYSTEM_PROMPT, now),
                 )
             conn.execute(
                 "INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?);",

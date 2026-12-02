@@ -3,8 +3,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{json, Value};
 
 use crate::error::NovaError;
 use crate::ipc::{
@@ -214,20 +215,28 @@ impl Supervisor {
         Ok(health)
     }
 
-    pub async fn send_echo(&self, message: String) -> Result<EchoResult, NovaError> {
+    pub async fn call_ipc<T: DeserializeOwned>(
+        &self,
+        method: &str,
+        params: Value,
+    ) -> Result<T, NovaError> {
         let handle = self.active_handle()?;
         let val = handle
-            .send_request(
-                "agent.echo",
-                json!({ "message": message, "emit_event": true }),
-                DEFAULT_IPC_TIMEOUT_MS,
-            )
+            .send_request(method, params, DEFAULT_IPC_TIMEOUT_MS)
             .await?;
         serde_json::from_value(val).map_err(|e| NovaError::IpcProtocol {
             code: "INVALID_RESPONSE".to_string(),
-            message: format!("Invalid echo payload: {e}"),
+            message: format!("Invalid payload for '{method}': {e}"),
             retryable: false,
         })
+    }
+
+    pub async fn send_echo(&self, message: String) -> Result<EchoResult, NovaError> {
+        self.call_ipc(
+            "agent.echo",
+            json!({ "message": message, "emit_event": true }),
+        )
+        .await
     }
 
     pub async fn shutdown(&self) {
@@ -287,7 +296,7 @@ impl Supervisor {
 
         let callbacks = ProcessCallbacks {
             on_event: Arc::new(move |evt| {
-                {
+                if evt.event != "conversation.delta" {
                     let mut events = inner_evt
                         .recent_events
                         .lock()

@@ -1,8 +1,48 @@
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use nova_desktop_lib::lifecycle::{NoopSink, Supervisor, SupervisorState};
+use nova_desktop_lib::ipc::{
+    CancelConversationResponse, ConversationDetailResponse, EventEnvelope, SettingsResponse,
+    SubmitConversationResponse,
+};
+use nova_desktop_lib::lifecycle::{
+    NoopSink, ServiceSnapshot, Supervisor, SupervisorSink, SupervisorState,
+};
 use nova_desktop_lib::process_manager::SidecarLaunchConfig;
+
+struct TempDataGuard(PathBuf);
+
+impl TempDataGuard {
+    fn new(name: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!(
+            "nova_test_{name}_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp data dir");
+        Self(dir)
+    }
+
+    fn path(&self) -> &PathBuf {
+        &self.0
+    }
+}
+
+impl Drop for TempDataGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn test_config_with_data(data_dir: &Path) -> SidecarLaunchConfig {
+    let mut cfg = SidecarLaunchConfig::discover_dev_default()
+        .expect("Python intelligence venv should exist at apps/intelligence/.venv");
+    cfg.env.push((
+        "NOVA_DATA_DIR".to_string(),
+        data_dir.to_string_lossy().to_string(),
+    ));
+    cfg
+}
 
 fn is_pid_alive(pid: u32) -> bool {
     #[cfg(windows)]
@@ -40,8 +80,8 @@ fn kill_pid(pid: u32) {
 
 #[tokio::test]
 async fn python_sidecar_handshake_echo_health_and_clean_shutdown() {
-    let config = SidecarLaunchConfig::discover_dev_default()
-        .expect("Python intelligence venv should exist at apps/intelligence/.venv");
+    let data = TempDataGuard::new("hs");
+    let config = test_config_with_data(data.path());
     let supervisor = Supervisor::new(config, Arc::new(NoopSink));
 
     let snapshot = supervisor
@@ -62,8 +102,9 @@ async fn python_sidecar_handshake_echo_health_and_clean_shutdown() {
     let hs = snapshot
         .handshake
         .expect("Handshake result should be cached");
-    assert_eq!(hs.protocol_version, "1.0");
+    assert_eq!(hs.protocol_version, "1.1");
     assert!(hs.methods.contains(&"agent.echo".to_string()));
+    assert!(hs.methods.contains(&"conversation.submit".to_string()));
 
     let echo = supervisor
         .send_echo("M1 cross-process integration".to_string())
@@ -93,8 +134,8 @@ async fn python_sidecar_handshake_echo_health_and_clean_shutdown() {
 
 #[tokio::test]
 async fn python_unexpected_crash_triggers_bounded_restart_and_halt() {
-    let config = SidecarLaunchConfig::discover_dev_default()
-        .expect("Python intelligence venv should exist at apps/intelligence/.venv");
+    let data = TempDataGuard::new("crash");
+    let config = test_config_with_data(data.path());
     let supervisor = Supervisor::new(config, Arc::new(NoopSink));
 
     let initial = supervisor
@@ -208,8 +249,8 @@ async fn ipc_sequential_invalid_unavailable_timeout_and_ollama_degraded() {
     use nova_desktop_lib::process_manager::{ProcessCallbacks, PythonProcessHandle};
     use serde_json::json;
 
-    let mut config =
-        SidecarLaunchConfig::discover_dev_default().expect("Python intelligence venv should exist");
+    let data = TempDataGuard::new("seq");
+    let mut config = test_config_with_data(data.path());
     // Point Ollama to an unused localhost port so we also verify graceful Ollama-unavailable handling.
     config.env.push((
         "NOVA_OLLAMA_BASE_URL".to_string(),
@@ -297,4 +338,169 @@ async fn ipc_sequential_invalid_unavailable_timeout_and_ollama_degraded() {
         NovaError::Timeout { timeout_ms: 150 }
     ));
     handle.kill_and_wait();
+}
+
+struct RecordingSink {
+    events: Mutex<Vec<EventEnvelope>>,
+}
+
+impl RecordingSink {
+    fn new() -> Self {
+        Self {
+            events: Mutex::new(Vec::new()),
+        }
+    }
+}
+
+impl SupervisorSink for RecordingSink {
+    fn on_snapshot(&self, _snapshot: ServiceSnapshot) {}
+
+    fn on_event(&self, event: EventEnvelope) {
+        self.events.lock().expect("events lock").push(event);
+    }
+}
+
+#[tokio::test]
+async fn m2_rust_python_ollama_streaming_persistence_and_cancel() {
+    use serde_json::json;
+
+    let data = TempDataGuard::new("m2_e2e");
+    let config = test_config_with_data(data.path());
+
+    let sink = Arc::new(RecordingSink::new());
+    let supervisor = Supervisor::new(config.clone(), sink.clone());
+    let snap = supervisor.start().await.expect("Supervisor should start");
+
+    let health = snap.health.expect("Health check must populate");
+    if !health.ollama.reachable || !health.ollama.target_model_installed {
+        supervisor.shutdown().await;
+        eprintln!("Skipping real Ollama Rust integration check because qwen3.5:9b is offline.");
+        return;
+    }
+
+    let settings_res: SettingsResponse = supervisor
+        .call_ipc("settings.get", json!({}))
+        .await
+        .expect("settings.get should succeed");
+    assert_eq!(settings_res.settings.model, "qwen3.5:9b");
+    assert_eq!(settings_res.settings.context_length, 4096);
+
+    // 1. Submit real Qwen prompt and observe progressive streaming events through Rust SupervisorSink
+    let submit_res: SubmitConversationResponse = supervisor
+        .call_ipc(
+            "conversation.submit",
+            json!({
+                "content": "Reply with the exact token NOVA_RUST_PY_OK.",
+                "thinking_enabled": false
+            }),
+        )
+        .await
+        .expect("conversation.submit should succeed");
+    assert!(submit_res.accepted);
+    let conv_id = submit_res.conversation_id.clone();
+
+    let mut completed_content = None;
+    for _ in 0..240 {
+        {
+            let evts = sink.events.lock().expect("events lock");
+            if let Some(done) = evts.iter().find(|e| {
+                e.event == "conversation.completed"
+                    && e.payload.get("session_id").and_then(|v| v.as_str())
+                        == Some(submit_res.session_id.as_str())
+            }) {
+                completed_content = done
+                    .payload
+                    .get("content")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string);
+                break;
+            }
+            if let Some(failed) = evts.iter().find(|e| e.event == "conversation.failed") {
+                panic!("Real Qwen generation failed: {:?}", failed.payload);
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let reply = completed_content.expect("Should receive conversation.completed from Python->Rust");
+    assert!(
+        reply.contains("NOVA_RUST_PY_OK"),
+        "Unexpected Qwen reply: {reply}"
+    );
+    assert!(
+        sink.events
+            .lock()
+            .expect("events lock")
+            .iter()
+            .any(|e| e.event == "conversation.delta"),
+        "Expected incremental conversation.delta events"
+    );
+
+    // 2. Test active cancellation forwarding through Rust -> Python
+    let long_sub: SubmitConversationResponse = supervisor
+        .call_ipc(
+            "conversation.submit",
+            json!({
+                "conversation_id": conv_id,
+                "content": "Write a 400-word essay about operating systems.",
+                "thinking_enabled": false
+            }),
+        )
+        .await
+        .expect("Second submit should succeed");
+
+    // Wait briefly until conversation.started or first delta arrives, then cancel
+    for _ in 0..50 {
+        let has_started = sink.events.lock().expect("events lock").iter().any(|e| {
+            (e.event == "conversation.started" || e.event == "conversation.delta")
+                && e.payload.get("session_id").and_then(|v| v.as_str())
+                    == Some(long_sub.session_id.as_str())
+        });
+        if has_started {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+
+    let cancel_res: CancelConversationResponse = supervisor
+        .call_ipc(
+            "conversation.cancel",
+            json!({ "session_id": long_sub.session_id }),
+        )
+        .await
+        .expect("conversation.cancel should return cleanly");
+    assert_eq!(
+        cancel_res.session_id.as_deref(),
+        Some(long_sub.session_id.as_str())
+    );
+
+    // Wait for cancelled (or completed if Ollama finished instantly) event
+    let mut settled = false;
+    for _ in 0..80 {
+        if sink.events.lock().expect("events lock").iter().any(|e| {
+            (e.event == "conversation.cancelled" || e.event == "conversation.completed")
+                && e.payload.get("session_id").and_then(|v| v.as_str())
+                    == Some(long_sub.session_id.as_str())
+        }) {
+            settled = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(settled, "Cancelled generation must settle cleanly");
+
+    // 3. Restart supervisor completely and confirm conversation persisted in encrypted SQLCipher DB
+    supervisor.shutdown().await;
+
+    let supervisor2 = Supervisor::new(config, Arc::new(NoopSink));
+    supervisor2
+        .start()
+        .await
+        .expect("Second supervisor start should succeed");
+    let detail: ConversationDetailResponse = supervisor2
+        .call_ipc("conversation.get", json!({ "conversation_id": conv_id }))
+        .await
+        .expect("Persisted conversation should load after restart");
+    assert!(detail.messages.len() >= 2);
+    assert!(detail.messages[1].content.contains("NOVA_RUST_PY_OK"));
+    supervisor2.shutdown().await;
 }

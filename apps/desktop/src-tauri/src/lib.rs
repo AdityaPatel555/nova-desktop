@@ -15,9 +15,12 @@ use tauri::{
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
 
 use crate::commands::{
-    check_service_health, get_service_snapshot, get_shortcut_status, hide_main_window,
-    restart_intelligence_service, send_echo_message, toggle_or_focus_window_impl,
-    toggle_window_visibility, AppState, ShortcutStatus,
+    cancel_conversation_generation, check_service_health, create_conversation, delete_conversation,
+    get_conversation, get_model_settings, get_service_snapshot, get_shortcut_status,
+    hide_main_window, inspect_ollama_model, list_conversations, rename_conversation,
+    restart_intelligence_service, send_echo_message, submit_conversation_message,
+    toggle_or_focus_window_impl, toggle_window_visibility, update_model_settings, AppState,
+    ShortcutStatus,
 };
 use crate::ipc::EventEnvelope;
 use crate::lifecycle::{ServiceSnapshot, Supervisor, SupervisorSink};
@@ -160,6 +163,16 @@ pub fn run() {
             get_shortcut_status,
             toggle_window_visibility,
             hide_main_window,
+            list_conversations,
+            create_conversation,
+            get_conversation,
+            rename_conversation,
+            delete_conversation,
+            submit_conversation_message,
+            cancel_conversation_generation,
+            get_model_settings,
+            update_model_settings,
+            inspect_ollama_model,
         ])
         .build(tauri::generate_context!())
         .expect("error while building NOVA tauri application");
