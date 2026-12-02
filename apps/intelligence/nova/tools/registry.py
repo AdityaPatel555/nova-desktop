@@ -39,6 +39,7 @@ class ToolExecutionContext:
     cancel_token: CancellationToken
     max_output_bytes: int = 32_768
     recovery_dir: Path | None = None
+    approved_execution_plan: dict[str, Any] | None = None
 
 
 @dataclass(frozen=True)

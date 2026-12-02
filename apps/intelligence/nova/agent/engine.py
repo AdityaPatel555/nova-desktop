@@ -28,6 +28,7 @@ from nova.models.provider import (
 )
 from nova.security.policy import (
     PolicyEngine,
+    WorkspaceBoundaryError,
     normalize_approved_roots,
     resolve_safe_workspace_path,
     sanitize_args_for_ledger,
@@ -36,6 +37,7 @@ from nova.storage.agent_ledger import AgentLedgerRepository
 from nova.storage.keyring_dpapi import resolve_default_data_dir
 from nova.storage.repository import NovaRepository
 from nova.tools.builtin import create_default_tool_registry
+from nova.tools.project_tools import resolve_project_test_execution
 from nova.tools.registry import (
     ToolDefinition,
     ToolExecutionContext,
@@ -127,6 +129,7 @@ class _AuthWaiter:
     decision: str = "deny"
     reason: str | None = None
     decided_by: str = "rust_broker"
+    resolved: bool = False
 
 
 class AgentEngine:
@@ -216,8 +219,9 @@ class AgentEngine:
     ) -> bool:
         with self._lock:
             waiter = self._auth_waiters.get(invocation_id)
-            if waiter is None or waiter.task_id != task_id:
+            if waiter is None or waiter.task_id != task_id or waiter.resolved:
                 return False
+            waiter.resolved = True
             waiter.decision = decision
             waiter.reason = reason
             waiter.decided_by = decided_by
@@ -319,10 +323,10 @@ class AgentEngine:
         approved_roots: tuple[Path, ...],
         token: CancellationToken,
         correlation_id: str | None,
-    ) -> tuple[bool, str, str, str]:
+    ) -> tuple[bool, str, str, str, dict[str, Any] | None]:
         """Evaluate local policy and host broker gate cleanly.
 
-        Returns (allowed, permission_decision_label, decided_by, reason).
+        Returns (allowed, permission_decision_label, decided_by, reason, execution_details).
         """
         local_decision = self._policy.evaluate(
             tool=tool,
@@ -332,10 +336,28 @@ class AgentEngine:
             emergency_stop_active=self.emergency_stop_active,
         )
         if local_decision.outcome == "deny":
-            return False, "deny", "python_policy", local_decision.reason
+            return False, "deny", "python_policy", local_decision.reason, None
+
+        execution_details: dict[str, Any] | None = local_decision.execution_details
+        effective_reason = local_decision.reason
+        if tool.name == "project.run_tests":
+            try:
+                resolved_plan = resolve_project_test_execution(
+                    str(validated_args.get("path", ".")),
+                    str(validated_args.get("profile", "")),
+                    approved_roots,
+                )
+                execution_details = resolved_plan.to_approval_details()
+                effective_reason = (
+                    f"Running '{resolved_plan.profile}' tests executes project-controlled code inside "
+                    f"'{resolved_plan.workdir}' using '{execution_details['command']}'. "
+                    "Explicit user approval is required."
+                )
+            except (WorkspaceBoundaryError, OSError, ValueError) as exc:
+                return False, "deny", "python_policy", str(exc), None
 
         if not self._use_host_broker and local_decision.outcome == "allow":
-            return True, "allow", "python_policy", local_decision.reason
+            return True, "allow", "python_policy", effective_reason, execution_details
 
         waiter = _AuthWaiter(task_id=task_id, event=threading.Event())
         with self._lock:
@@ -348,7 +370,7 @@ class AgentEngine:
                 invocation_id=invocation_id,
                 tool_name=tool.name,
                 target_resource=target_resource,
-                reason=local_decision.reason,
+                reason=effective_reason,
                 risk_level=tool.risk_level,
                 reversible=tool.reversible,
             )
@@ -361,9 +383,10 @@ class AgentEngine:
                         "invocation_id": invocation_id,
                         "tool_name": tool.name,
                         "target_resource": target_resource,
-                        "reason": local_decision.reason,
+                        "reason": effective_reason,
                         "risk_level": tool.risk_level,
                         "reversible": tool.reversible,
+                        "execution_details": execution_details,
                     },
                     correlation_id,
                 )
@@ -379,6 +402,8 @@ class AgentEngine:
                 "risk_level": tool.risk_level,
                 "reversible": tool.reversible,
                 "target_resource": target_resource,
+                "reason": effective_reason,
+                "execution_details": execution_details,
                 "local_outcome": local_decision.outcome,
             },
             correlation_id,
@@ -390,11 +415,11 @@ class AgentEngine:
             if token.cancelled or self.emergency_stop_active:
                 with self._lock:
                     self._auth_waiters.pop(invocation_id, None)
-                return False, "rejected_by_user", "user_cancel", "Cancelled while awaiting approval."
+                return False, "rejected_by_user", "user_cancel", "Cancelled while awaiting approval.", None
             if time.monotonic() >= deadline:
                 with self._lock:
                     self._auth_waiters.pop(invocation_id, None)
-                return False, "rejected_by_user", "timeout", "Approval request timed out."
+                return False, "rejected_by_user", "timeout", "Approval request timed out.", None
 
         with self._lock:
             self._auth_waiters.pop(invocation_id, None)
@@ -408,7 +433,7 @@ class AgentEngine:
                     decided_by=waiter.decided_by,
                     reason=waiter.reason or "Approved by user.",
                 )
-            return True, perm, waiter.decided_by, waiter.reason or "Authorized."
+            return True, perm, waiter.decided_by, waiter.reason or "Authorized.", execution_details
 
         perm = "rejected_by_user" if waiter.decided_by in ("user_ui", "user", "user_cancel") else "deny"
         if waiter.decided_by in ("user_ui", "user", "user_cancel"):
@@ -418,7 +443,7 @@ class AgentEngine:
                 decided_by=waiter.decided_by,
                 reason=waiter.reason or "Rejected by user.",
             )
-        return False, perm, waiter.decided_by, waiter.reason or "Denied by host broker."
+        return False, perm, waiter.decided_by, waiter.reason or "Denied by host broker.", None
 
     def _run_task(
         self,
@@ -665,7 +690,7 @@ class AgentEngine:
 
                     # Pause active runtime timer during user approval wait
                     active_runtime += time.monotonic() - segment_start
-                    allowed, perm_label, decided_by, dec_reason = self._authorize_invocation(
+                    allowed, perm_label, decided_by, dec_reason, exec_details = self._authorize_invocation(
                         task_id=task_id,
                         invocation_id=inv_id,
                         tool=tool_def,
@@ -780,6 +805,7 @@ class AgentEngine:
                         data_dir=data_dir,
                         cancel_token=token,
                         max_output_bytes=max_output_bytes,
+                        approved_execution_plan=exec_details,
                     )
 
                     attempts = 1 + (budget.max_retries if tool_def.idempotent else 0)

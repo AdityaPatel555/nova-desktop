@@ -92,6 +92,7 @@ class PolicyDecision:
     reason: str
     target_resource: str
     reversible: bool
+    execution_details: dict[str, Any] | None = None
 
 
 def redact_secrets(text: str) -> str:
@@ -361,9 +362,15 @@ class PolicyEngine:
                 )
 
         if tool.requires_explicit_approval is True or tool.permission_category in ("execution", "sensitive"):
+            reason = f"Tool '{tool.name}' performs a {tool.permission_category} operation ({tool.risk_level} risk)."
+            if tool.name == "project.run_tests":
+                reason = (
+                    f"Running '{profile}' test suite executes project-controlled code inside '{args.get('path', '.')}'. "
+                    "Explicit user approval is required."
+                )
             return PolicyDecision(
                 outcome="require_approval",
-                reason=f"Tool '{tool.name}' performs a {tool.permission_category} operation ({tool.risk_level} risk).",
+                reason=reason,
                 target_resource=target_resource,
                 reversible=tool.reversible,
             )
