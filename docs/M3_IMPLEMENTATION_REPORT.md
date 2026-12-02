@@ -103,51 +103,66 @@ See [M3-AGENT-ARCHITECTURE.md](file:///D:/dev/nova/docs/architecture/M3-AGENT-AR
 
 ---
 
-## 7. Tests & Exact Final Results
+## 7. Security Remediation Hardening Pass (Win32 Handle & Execution Audit)
 
-All checks below ran cleanly after the final code commit `ca8a73d`:
+Following initial M3 completion on PR `#1`, a dedicated security-remediation pass addressed five concrete weaknesses (verified on real Windows 11 hardware):
+
+| Remediation | Original Weakness & Root Cause | Fix Implemented | Regression Tests Added | Residual Limitation |
+|---|---|---|---|---|
+| **A — Temp Files, `file.create`, Backups & Rename** | Predictable `.nova_tmp_<pid>_<name>` temp name; `Path.write_bytes()` lacked `O_EXCL`/reparse guard; `file.create` checked `exists()` before `os.replace` (overwrite race); `file.rename` used `os.replace`. | Switched temp names to `secrets.token_hex(16)`, created temp/target/`.bak` handles via Win32 `CreateFileW(CREATE_NEW, FILE_FLAG_OPEN_REPARSE_POINT)` + `GetFinalPathNameByHandleW`, switched `file.create` to atomic `CREATE_NEW`, hardened `_safe_unlink_created`, and switched `file.rename` to non-overwriting `os.rename`. | [test_file_security_regressions.py](file:///D:/dev/nova/apps/intelligence/tests/test_file_security_regressions.py) (6 tests incl. 8-thread `file.create` race, collisions, junction/parent swap, failed-write cleanup, `.bak` collision). | Win32 `os.replace` (`MoveFileExW`) operates on paths rather than dir handles, leaving a narrow sub-millisecond rename window despite pre-replace handle validation. |
+| **B — Trusted Desktop Executable Resolution** | `system.open_application` passed bare `notepad.exe`/`calc.exe`/`explorer.exe` (and `_gpu_summary` used `shutil.which("nvidia-smi")`), exposing CWD/PATH hijack risk. | Queries OS directories via `GetSystemDirectoryW` / `GetSystemWindowsDirectoryW` (never `PATH`/`CWD`/`WindowsApps`), verifies regular non-reparse `.exe` via Win32 handle; fails closed if missing. `calc` uses verified inbox `System32\calc.exe` launcher stub forwarding to the Store Calculator package. | [test_executable_resolution.py](file:///D:/dev/nova/apps/intelligence/tests/test_executable_resolution.py) (3 tests covering CWD/PATH poisoning, missing/redirected binary, reparse System32, allowlist/approval). | Assumes inbox `System32\calc.exe` exists on target Windows 11 image; deliberately refuses AppData reparse aliases or fallback search if absent. |
+| **C — Bounded Streaming `file.read`** | `file.read` called `resolved.read_bytes()` loading entire files into RAM before slicing/truncation. | Implemented handle-based `64 KiB` chunked streaming with incremental SHA-256, incremental UTF-8 decoding, multibyte boundary-safe slicing (`_slice_utf8_clean`), and `16 MiB` `MAX_STREAM_READ_BYTES` cap (applied to `verifier.py` and `workspace_tools.py` too). | [test_bounded_file_read.py](file:///D:/dev/nova/apps/intelligence/tests/test_bounded_file_read.py) (4 tests incl. 2.9 MB file with `Path.read_bytes` banned, multibyte UTF-8 cut, concurrent grow/shrink). | Files exceeding `16 MiB` fail closed cleanly rather than emitting partial `sha256`/`total_lines`. |
+| **D — Meaningful `project.run_tests` Execution & Approval** | Resolved workspace `.venv\Scripts\pytest.exe` (project-controlled binary) or `shutil.which("pnpm"/"cargo")` / bare fallback; approval UI lacked command/directory details; no process-tree kill on timeout/cancel. | Removed project-local runner lookup & `PATH` fallbacks (`pytest` uses NOVA runtime `sys.executable -m pytest -q`; `vitest`/`cargo_test` use fixed `.exe` toolchain dirs), pre-resolved & bound `execution_details` through Rust broker into `ApprovalCard`, added **Executes Project-Controlled Code** warning, sanitized child `PATH`, and added Win32 `taskkill /F /T`. | [test_test_runner_security.py](file:///D:/dev/nova/apps/intelligence/tests/test_test_runner_security.py) (4 tests incl. PATH/local-runner poison, grandchild tree kill on cancel & timeout, drift rejection), Rust `security::tests`, Vitest `App.test.tsx`. | Fixed toolchain directories for `pnpm`/`cargo` still assume non-malicious local toolchain binaries (`node`/`pnpm`/`cargo`), and approved test scripts inherently execute project code as warned. |
+| **§7 Cross-Layer Boundary Audit** | `resolve_task_approval` popped `pending_approvals` before checking `task_id`; `git_tools` used bare `"git"`; stale task approvals lingered until timeout. | Added atomic `take_pending_for_task` & `clear_task_pending` in Rust `PermissionBroker`, fixed-location `git.exe` + `-c core.fsmonitor=false`, `resolve_authorization` single-use guard. | [test_security_boundaries_audit.py](file:///D:/dev/nova/apps/intelligence/tests/test_security_boundaries_audit.py) (3 tests) + Rust broker unit assertions. | Formal external third-party penetration audit has not been performed. |
+
+---
+
+## 8. Tests & Exact Final Results
+
+All checks below ran cleanly after the final code/remediation commit `3e4ea37` on real Windows 11 hardware:
 
 | Suite / Command | Scope | Result | Timing / Count |
 |---|---|---|---|
-| `apps/intelligence\.venv\Scripts\pytest.exe tests -v` | M1 + M2 + M3 contracts, registry, security (incl. Win32 NTFS junction), tools, ledger, agent engine, and real `qwen3.5:9b` agent + chat tests | **PASS** | **`45/45` passed** in `67.18s` |
+| `apps/intelligence\.venv\Scripts\pytest.exe tests -v` | All M1/M2/M3 unit, security remediation (Win32 NTFS junction/race/executable/streaming/runner-tree), SQLCipher v2 ledger, and live `qwen3.5:9b` tests | **PASS** | **`65/65` passed** (`0` skipped) in `78.34s` |
 | `pnpm typecheck` (`tsc --noEmit`) | TypeScript compilation across React/TS shell | **PASS** | `0` errors |
-| `pnpm test` (`vitest run`) | M1, M2, M3 `App.test.tsx` (plan timeline, Orb `Working`/`Thinking`/`Idle`/`Error`, Approval UI, Stop Task, Emergency Stop, workspace roots) | **PASS** | **`6/6` passed** (`932ms` tests / `3.44s` total) |
-| `pnpm build` (`tsc && vite build`) | Production frontend bundle | **PASS** | Built in `295ms` (`606.88 kB` JS / `185.79 kB` gzip; advisory chunk >500 kB warning) |
+| `pnpm test` (`vitest run`) | M1, M2, M3 `App.test.tsx` (incl. `project.run_tests` project-code warning, provenance & command details) | **PASS** | **`7/7` passed** (`1562ms` tests / `4.57s` total) |
+| `pnpm build` (`tsc && vite build`) | Production frontend bundle | **PASS** | Built in `441ms` (`608.79 kB` JS / `186.18 kB` gzip; advisory >500 kB chunk warning) |
 | `cargo fmt --check` | Rust formatting | **PASS** | Exit `0` |
 | `cargo clippy --all-targets -- -D warnings` | Rust lint across host & integration tests | **PASS** | `0` warnings |
-| `cargo test --lib` (`src/lib.rs`) | Rust IPC parsing + `PermissionBroker` unit tests | **PASS** | **`3/3` passed** (`0.00s`) |
-| `cargo test --test supervisor_integration` | Real Rust ↔ Python M1/M2/M3 broker, approval & live `qwen3.5:9b` E2E | **PASS** | **`5/5` passed** (`73.74s`) |
-| `pnpm tauri build --no-bundle` | Production Windows desktop executable | **PASS** | Built `nova_desktop.exe` in `35.91s` (`vite` `293ms`) |
-| Live WebView2 E2E (`verify_live_m3.ps1`) | Live UIA + PrintWindow E2E (`qwen3.5:9b`, Approval UI, DB encryption, clean quit) | **PASS** | Exit `0`, `PY_AFTER_CLOSE=0` |
+| `cargo test --lib` (`src/lib.rs`) | Rust IPC parsing + `PermissionBroker` unit tests (incl. project test runner guard & atomic task-bound pending approvals) | **PASS** | **`3/3` passed** (`0.01s`) |
+| `cargo test --test supervisor_integration` | Real Rust ↔ Python M1/M2/M3 broker, approval & live `qwen3.5:9b` E2E | **PASS** | **`5/5` passed** (`40.04s`) |
+| `pnpm tauri build --no-bundle` | Production Windows desktop executable | **PASS** | Built `nova_desktop.exe` in `26.51s` (`vite` `325ms`) |
+| Live WebView2 E2E (`verify_live_m3.ps1`) | Live UIA + PrintWindow E2E (`qwen3.5:9b`, workspace root, Approval UI, verified `live_note.txt`, Emergency Stop, DB encryption, clean quit) | **PASS** | Exit `0`, `PY_AFTER_CLOSE=0` |
 | Physical Desktop Global Hotkey / Explorer Tray Context Menu | Default interactive Windows desktop hardware input | **NOT TESTED** | Automated runs use isolated agent desktop (unchanged from M1/M2) |
 
 ---
 
-## 8. Performance Measurements
+## 9. Performance Measurements
 
 - **Live UI Tool Execution:** `workspace.list_files` `8.91 ms`, `file.read` `5.54 ms`, `file.write` (with `.bak` backup + atomic replace + SHA-256 verification) `15.84 ms`.
-- **Full Python Suite (`pytest`, 45 tests incl. 2 live Qwen runs):** `67.18s`.
-- **Full Rust Suite (`cargo test`, 3 unit + 5 cross-process integration incl. live Qwen M2+M3):** `73.74s`.
-- **Production Frontend Bundle (`vite build`):** `293–295ms` (`dist/assets/index-CAnqJG-w.js` `606.88 kB` / `185.79 kB` gzip; `dist/assets/index-AJzXfclY.css` `42.04 kB` / `7.34 kB` gzip).
-- **Tauri Release Compile (`pnpm tauri build --no-bundle`):** `35.91s`.
+- **Full Python Suite (`pytest`, 65 tests incl. live Qwen runs):** `78.34s`.
+- **Full Rust Integration Suite (`supervisor_integration`, 5 tests incl. live Qwen M2+M3):** `40.04s`.
+- **Production Frontend Bundle (`vite build`):** `441ms` (`dist/assets/index-D7hx7D7Z.js` `608.79 kB` / `186.18 kB` gzip; `dist/assets/index-DYaFJadt.css` `42.85 kB` / `7.48 kB` gzip).
+- **Tauri Release Compile (`pnpm tauri build --no-bundle`):** `26.51s`.
 
 ---
 
-## 9. Plugin & Tool Usage
+## 10. Plugin & Tool Usage
 
-- **`gh` CLI (`2.103.3`):** Authenticated as `AdityaPatel555`; created public repository `AdityaPatel555/nova-desktop`, configured metadata/topics, verified remote pushes, and prepared PR workflow.
-- **`agy-fast` MCP (`batch_search`, `run_checks`):** Parallel search and batched test verification (`pytest` + `pnpm`).
+- **`gh` CLI (`2.103.3`):** Authenticated as `AdityaPatel555`; created public repository `AdityaPatel555/nova-desktop`, configured PR `#1`, verified remote pushes on `feat/m3-agent-execution`.
+- **`agy-fast` MCP (`batch_search`, `run_checks`):** Code search and batched frontend build/test execution.
 - **`context-mode` MCP:** Enforced 8 KB file read budgeting.
-- **Native Tooling:** `UIAutomationClient` + Win32 `PrintWindow` for live WebView2 verification, Python secret/path scanner (`security_audit.py`), `pytest`, `vitest`, `tsc`, `vite`, `cargo`, `rustfmt`, `clippy`, `git`, and local `ollama`.
-- **Skipped / Not Installed:** No external plugins (`gitleaks`, `bandit`, `cargo-audit`, or Marketplace security plugins) were installed; local repository audit + dual Rust/Python security unit tests verified the tree without third-party uploads.
+- **Native Tooling:** `UIAutomationClient` + Win32 `PrintWindow` for live WebView2 verification, Python secret/path scanner, `pytest`, `vitest`, `tsc`, `vite`, `cargo`, `rustfmt`, `clippy`, `git`, and local `ollama`.
+- **Skipped / Not Installed:** No external or paid plugins were installed or used.
 
 ---
 
-## 10. Git Commit History & GitHub Links
+## 11. Git Commit History & GitHub Links
 
 - **Repository URL:** `https://github.com/AdityaPatel555/nova-desktop`
+- **Pull Request:** `https://github.com/AdityaPatel555/nova-desktop/pull/1` (`OPEN`, targets `main`)
 - **`main` (`08302e4`–`a740d41`, published):** Preserves all 14 M0–M2 commits verbatim plus path-redaction/gitignore commit `a740d41`.
-- **`feat/m3-agent-execution` M3 Commits (each pushed immediately after tests passed):**
+- **`feat/m3-agent-execution` M3 Commits:**
   1. `23d1be7` — `chore(m3): establish agent execution contracts and v1.1 schemas`
   2. `a861fa4` — `feat(tools): add typed tool registry with Pydantic validation and timeout bounds`
   3. `f138b7c` — `feat(security): add Python policy engine, path guard, and Rust PermissionBroker`
@@ -156,20 +171,28 @@ All checks below ran cleanly after the final code commit `ca8a73d`:
   6. `d4b2d63` — `feat(agent): implement state machine, bounded Qwen tool loop, verification, and IPC wiring`
   7. `ed7d597` — `feat(host): integrate Rust PermissionBroker, approval forwarding, and agent commands`
   8. `ca8a73d` — `feat(ui): implement autonomous Tasks timeline, Approval UI, Workspace roots, and Orb Working state`
-  9. *(Final docs commit)* — `docs(m3): add M3 architecture, security, and implementation reports`
+  9. `8c0cffd` — `docs(m3): add M3 architecture, security, and implementation reports`
+  10. `87f1a24` — `fix(security): harden exclusive file creation, temporary writes, and backups`
+  11. `ff1a0ae` — `fix(security): resolve desktop applications from trusted system directories`
+  12. `f18a20a` — `fix(files): implement bounded streaming file reads`
+  13. `e464a8e` — `fix(security): harden approved test runner execution and process cleanup`
+  14. `7bf6e4d` — `feat(ui): clarify project code execution approval details and broker binding`
+  15. `3e4ea37` — `test(security): harden git/workspace boundaries, approval atomicity, and isolation`
+  16. *(Final remediation docs commit)* — `docs(m3): document security remediation and verification evidence`
 
 ---
 
-## 11. Remaining Limitations
+## 12. Remaining Limitations
 
-1. **Chunk Size Warning (`606.88 kB`):** Frontend production JS exceeds 500 kB due to Markdown rendering libraries bundled into the main chunk (non-blocking Vite advisory; code-splitting remains deferred optimization).
+1. **Chunk Size Warning (`608.79 kB`):** Frontend production JS exceeds 500 kB due to Markdown rendering libraries bundled into the main chunk (non-blocking Vite advisory).
 2. **Voice Subsystems (`Listening` / `Speaking`):** Intentionally excluded from M3; scheduled for M4 (`openWakeWord`, `faster-whisper`, `Kokoro`).
 3. **Structured Planner Tail Length:** When generating complex 3-step rationales at `max_tokens: 220`, Qwen's optional `plan_rationale` prose may occasionally end mid-clause without affecting step array parsing or execution.
-4. **Broad Desktop/Browser Automation:** Full Windows UI Automation interaction and Playwright browser control remain deferred beyond M3 scope.
+4. **Win32 Rename Path Window & Unaudited Status:** Standard Windows `os.replace` (`MoveFileExW`) operates on paths rather than open directory handles, leaving a narrow TOCTOU window between final parent verification and rename; a formal third-party security audit has not been performed.
+5. **Broad Desktop/Browser Automation:** Full Windows UI Automation interaction and Playwright browser control remain deferred beyond M3 scope.
 
 ---
 
-## 12. Budget Confirmation
+## 13. Budget Confirmation
 
 **Additional expenditure in INR: ₹0.**  
 Zero paid APIs, cloud services, plugins, certificates, domains, or extra model downloads were added. All execution uses local `qwen3.5:9b` via Ollama and open-source MIT/Apache-2.0/BSD dependencies.

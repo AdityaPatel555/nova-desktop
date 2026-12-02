@@ -38,7 +38,7 @@ Configured via `AgentBudgetConfig`:
 Additional protections:
 - **Duplicate Call Guard:** Identical `(tool_name, args)` calls that already succeeded cleanly twice in one task are blocked from re-executing and return a deterministic observation guiding Qwen to proceed or finish.
 - **Context Budget Manager (`_budget_agent_messages`):** Compresses compact Ollama tool schemas (`TypedToolRegistry.to_ollama_schema()`) and trims older `tool` observations when approaching `settings.context_length` (`4096` default), preventing prompt-overflow failures during multi-step inspection.
-- **Post-Execution Verification (`verify_task_execution`):** Re-checks disk file existence/SHA-256 after `file.create`, `file.write`, and `file.rename`, verifies `project.run_tests` exit status, and rejects tasks where all requested workspace/system operations were denied or empty.
+- **Authorization Binding & Verification (`verify_task_execution`):** Pre-resolves `project.run_tests` execution details (`profile`, `project_dir`, `executable`, `command`, `executable_origin`, `env_keys`), validates them in Rust `PermissionBroker` (`take_pending_for_task` prevents cross-task invalidation and terminal events clear stale pending approvals), binds `approved_execution_plan` in `ToolExecutionContext`, and re-verifies on-disk SHA-256 via handle-based streaming (`hash_regular_file_sha256`).
 
 ---
 
