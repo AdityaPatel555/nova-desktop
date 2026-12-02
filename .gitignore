@@ -9,6 +9,7 @@ desktop.ini
 !.env.example
 *.pem
 *.key
+*.dpapi
 *.pfx
 *.p12
 

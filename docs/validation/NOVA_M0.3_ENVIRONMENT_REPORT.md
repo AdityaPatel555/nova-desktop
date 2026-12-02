@@ -261,7 +261,7 @@ Verified against the existing local Ollama service:
 
 ## Saved Verification Logs
 
-Sanitized logs (with personal username redacted as `<USER>`) have been saved alongside this report in `C:\Users\Aditya Patel\Desktop\NOVA_M0.3_logs\`:
+Sanitized logs (with personal username redacted as `<USER>`) have been saved alongside this report in `<USER_HOME>\Desktop\NOVA_M0.3_logs\`:
 - `01_initial_audit_extra.log`
 - `02_rustup_install.log`
 - `03_python313_compat_and_sqlcipher.log`

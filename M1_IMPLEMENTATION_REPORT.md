@@ -101,7 +101,7 @@ Launched the live application via `powershell -ExecutionPolicy Bypass -File D:\d
 
 ## 8. Actual Screenshots & Evidence References
 
-Captured live from the running `scripts/dev.ps1` `NOVA` window (`PrintWindow` with `PW_RENDERFULLCONTENT`) in the session scratch directory (`C:\Users\Aditya Patel\.gemini\antigravity\brain\56379e35-6f5a-43e6-83bb-9e014843d138\scratch\screenshots\`):
+Captured live from the running `scripts/dev.ps1` `NOVA` window (`PrintWindow` with `PW_RENDERFULLCONTENT`) in the session scratch directory (`<USER_HOME>\.gemini\antigravity\brain\<session-id>\scratch\screenshots\`):
 - `01_overview_initial.png` — Live Overview (`ready`, PID `14848`, `qwen3.5:9b ready`, `Ctrl+Shift+Space (active)`).
 - `02_overview_echo_verified.png` — Live WebView2 E2E Echo #2 (`Echo response: Live WebView2 E2E test 2`, `id=req_48bd8b4fc2c5415590511f06c37a5844`, `pid=14848`, `#2` and `#3` `agent.event` rows).
 - `03_orb_thinking_state.png` — Live Orb `Thinking (Sim)` state transition.
