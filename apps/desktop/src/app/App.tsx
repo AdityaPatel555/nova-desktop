@@ -37,6 +37,12 @@ import type {
   ShellMode,
   ShortcutStatus,
   ToolMetadata,
+  VoiceAudioTestResponse,
+  VoiceDevicesResponse,
+  VoiceInputPatch,
+  VoiceOutputPatch,
+  VoiceRoute,
+  VoiceStatusResponse,
 } from '@/types/nova';
 
 export interface AppProps {
@@ -91,6 +97,17 @@ export function App({ host = novaHost }: AppProps) {
   const [submittingTask, setSubmittingTask] = useState(false);
   const [resolvingApproval, setResolvingApproval] = useState(false);
   const [taskError, setTaskError] = useState<string | null>(null);
+
+  // M4 Local Voice & Speech state
+  const [voiceStatus, setVoiceStatus] = useState<VoiceStatusResponse | null>(null);
+  const [voiceDevices, setVoiceDevices] = useState<VoiceDevicesResponse | null>(null);
+  const [voiceRoute, setVoiceRoute] = useState<VoiceRoute>('agent');
+  const [liveTranscript, setLiveTranscript] = useState<string | null>(null);
+  const [transcriptFinal, setTranscriptFinal] = useState(false);
+  const [voiceError, setVoiceError] = useState<string | null>(null);
+  const [savingVoice, setSavingVoice] = useState(false);
+  const [testingAudio, setTestingAudio] = useState(false);
+  const [lastAudioTest, setLastAudioTest] = useState<VoiceAudioTestResponse | null>(null);
 
   const activeSessionRef = useRef<string | null>(null);
   const activeConvIdRef = useRef<string | null>(null);
@@ -171,6 +188,8 @@ export function App({ host = novaHost }: AppProps) {
       const agentPromise = Promise.all([
         host.listWorkspaceRoots().then((r) => setWorkspaceRoots(r.roots)).catch(() => {}),
         host.listTools().then((t) => setTools(t.tools)).catch(() => {}),
+        host.voiceGetStatus().then((v) => setVoiceStatus(v)).catch(() => {}),
+        host.voiceListDevices().then((d) => setVoiceDevices(d)).catch(() => {}),
         refreshTasks().then(async (taskList) => {
           if (taskList.length > 0 && !activeTaskIdRef.current) {
             await loadTaskDetail(taskList[0].id);
@@ -295,6 +314,70 @@ export function App({ host = novaHost }: AppProps) {
         }
 
         if (!evt.event.startsWith('conversation.')) {
+          if (evt.event.startsWith('voice.')) {
+            const vp = evt.payload;
+            if (evt.event === 'voice.state.changed') {
+              const nextState = typeof vp.state === 'string' ? vp.state : 'idle';
+              const nextMic =
+                typeof vp.microphone_status === 'string' ? vp.microphone_status : 'off';
+              setVoiceStatus((prev) =>
+                prev
+                  ? {
+                      ...prev,
+                      state: nextState,
+                      microphone_status: nextMic,
+                      epoch: typeof vp.epoch === 'number' ? vp.epoch : prev.epoch,
+                      active_recording_id:
+                        typeof vp.active_recording_id === 'string' ? vp.active_recording_id : null,
+                      active_speech_id:
+                        typeof vp.active_speech_id === 'string' ? vp.active_speech_id : null,
+                      active_task_id: typeof vp.task_id === 'string' ? vp.task_id : null,
+                      active_session_id: typeof vp.session_id === 'string' ? vp.session_id : null,
+                      last_error: typeof vp.last_error === 'string' ? vp.last_error : null,
+                    }
+                  : prev,
+              );
+              if (nextState === 'recording' || nextState === 'idle') {
+                setVoiceError(null);
+              }
+              return;
+            }
+            if (evt.event === 'voice.devices.updated') {
+              setVoiceDevices(vp as unknown as VoiceDevicesResponse);
+              return;
+            }
+            if (evt.event === 'voice.transcript.partial') {
+              if (typeof vp.text === 'string' && vp.text.trim()) {
+                setLiveTranscript(vp.text);
+                setTranscriptFinal(false);
+              }
+              return;
+            }
+            if (evt.event === 'voice.transcript.final') {
+              setLiveTranscript(typeof vp.text === 'string' ? vp.text : '');
+              setTranscriptFinal(true);
+              setVoiceError(null);
+              return;
+            }
+            if (evt.event === 'voice.conversation.updated') {
+              const cid = typeof vp.conversation_id === 'string' ? vp.conversation_id : null;
+              void refreshConversations(searchQueryRef.current);
+              if (cid && (activeConvIdRef.current === cid || !activeConvIdRef.current)) {
+                void loadConversationDetail(cid);
+              }
+              if (typeof vp.task_id === 'string') {
+                void refreshTasks();
+              }
+              return;
+            }
+            if (evt.event === 'voice.error') {
+              const errCode = typeof vp.error_code === 'string' ? vp.error_code : 'VOICE_ERROR';
+              const errMsg = typeof vp.message === 'string' ? vp.message : 'Voice error occurred.';
+              setVoiceError(`[${errCode}] ${errMsg}`);
+              return;
+            }
+            return;
+          }
           void host.getServiceSnapshot().then((s) => {
             if (active) setSnapshot(s);
           });
@@ -713,25 +796,195 @@ export function App({ host = novaHost }: AppProps) {
     [host],
   );
 
-  // Real M3 Orb State transitions driven by actual chat + autonomous agent events.
+  // M4 Local Voice & Speech Handlers
+  const handleEnableMicrophone = useCallback(async () => {
+    setVoiceError(null);
+    setSavingVoice(true);
+    try {
+      const next = await host.voiceConfigureInput({ microphone_enabled: true });
+      setVoiceStatus(next);
+    } catch (err) {
+      setVoiceError(formatCommandError(err));
+    } finally {
+      setSavingVoice(false);
+    }
+  }, [host]);
+
+  const handleStartRecording = useCallback(async () => {
+    setVoiceError(null);
+    try {
+      await host.voiceRecordingStart({
+        mode: 'push_to_talk',
+        route: voiceRoute,
+        autoSubmit: true,
+        conversationId: activeConvIdRef.current ?? undefined,
+        thinkingEnabled,
+      });
+      setLiveTranscript(null);
+      setTranscriptFinal(false);
+      setVoiceStatus(await host.voiceGetStatus());
+    } catch (err) {
+      setVoiceError(formatCommandError(err));
+    }
+  }, [host, thinkingEnabled, voiceRoute]);
+
+  const handleStopRecording = useCallback(async () => {
+    setVoiceError(null);
+    try {
+      await host.voiceRecordingStop();
+      setVoiceStatus(await host.voiceGetStatus());
+    } catch (err) {
+      setVoiceError(formatCommandError(err));
+    }
+  }, [host]);
+
+  const handleCancelRecording = useCallback(async () => {
+    setVoiceError(null);
+    try {
+      await host.voiceRecordingCancel({ reason: 'user_cancelled' });
+      setVoiceStatus(await host.voiceGetStatus());
+    } catch (err) {
+      setVoiceError(formatCommandError(err));
+    }
+  }, [host]);
+
+  const handleCancelTranscription = useCallback(async () => {
+    setVoiceError(null);
+    try {
+      await host.voiceTranscriptionCancel({ reason: 'user_cancelled' });
+      setVoiceStatus(await host.voiceGetStatus());
+    } catch (err) {
+      setVoiceError(formatCommandError(err));
+    }
+  }, [host]);
+
+  const handleStopSpeaking = useCallback(async () => {
+    setVoiceError(null);
+    try {
+      await host.voiceSpeechStop({ reason: 'user_stopped' });
+      setVoiceStatus(await host.voiceGetStatus());
+    } catch (err) {
+      setVoiceError(formatCommandError(err));
+    }
+  }, [host]);
+
+  const handleSpeakText = useCallback(
+    async (text: string) => {
+      setVoiceError(null);
+      try {
+        await host.voiceSpeechSpeak({ text, interruptExisting: true });
+        setVoiceStatus(await host.voiceGetStatus());
+      } catch (err) {
+        setVoiceError(formatCommandError(err));
+      }
+    },
+    [host],
+  );
+
+  const handleConfigureVoiceInput = useCallback(
+    async (patch: VoiceInputPatch) => {
+      setSavingVoice(true);
+      setVoiceError(null);
+      try {
+        setVoiceStatus(await host.voiceConfigureInput(patch));
+      } catch (err) {
+        setVoiceError(formatCommandError(err));
+      } finally {
+        setSavingVoice(false);
+      }
+    },
+    [host],
+  );
+
+  const handleConfigureVoiceOutput = useCallback(
+    async (patch: VoiceOutputPatch) => {
+      setSavingVoice(true);
+      setVoiceError(null);
+      try {
+        setVoiceStatus(await host.voiceConfigureOutput(patch));
+      } catch (err) {
+        setVoiceError(formatCommandError(err));
+      } finally {
+        setSavingVoice(false);
+      }
+    },
+    [host],
+  );
+
+  const handleRefreshVoiceDevices = useCallback(async () => {
+    setVoiceError(null);
+    try {
+      setVoiceDevices(await host.voiceListDevices());
+    } catch (err) {
+      setVoiceError(formatCommandError(err));
+    }
+  }, [host]);
+
+  const handleConfigureWakeWord = useCallback(
+    async (enabled: boolean) => {
+      setSavingVoice(true);
+      setVoiceError(null);
+      try {
+        setVoiceStatus(await host.voiceWakeWordConfigure(enabled));
+      } catch (err) {
+        setVoiceError(formatCommandError(err));
+      } finally {
+        setSavingVoice(false);
+      }
+    },
+    [host],
+  );
+
+  const handleTestAudio = useCallback(
+    async (action: 'mic_level' | 'speaker_test') => {
+      setTestingAudio(true);
+      setVoiceError(null);
+      try {
+        const res = await host.voiceAudioTest({ action });
+        setLastAudioTest(res);
+      } catch (err) {
+        setVoiceError(formatCommandError(err));
+      } finally {
+        setTestingAudio(false);
+      }
+    },
+    [host],
+  );
+
+  // Real M3+M4 Orb State transitions driven by live chat, agent, and voice events.
   const activeAgentStatus = activeTaskDetail?.task.status ?? null;
+  const activeVoiceState = voiceStatus?.state ?? 'idle';
   const effectiveOrbState: OrbState =
-    pendingApproval !== null ||
-    activeSessionId !== null ||
-    activeAgentStatus === 'queued' ||
-    activeAgentStatus === 'planning' ||
-    activeAgentStatus === 'awaiting_approval' ||
-    activeAgentStatus === 'verifying'
-      ? 'thinking'
-      : activeAgentStatus === 'executing'
-        ? 'working'
-        : chatError ||
-            echoError ||
-            taskError ||
-            snapshot?.state === 'failed' ||
-            snapshot?.state === 'stopped'
-          ? 'error'
-          : 'idle';
+    activeVoiceState === 'recording'
+      ? 'recording'
+      : activeVoiceState === 'transcribing'
+        ? 'transcribing'
+        : activeVoiceState === 'speaking'
+          ? 'speaking'
+          : activeVoiceState === 'wake_listening'
+            ? 'listening'
+            : activeVoiceState === 'interrupted'
+              ? 'interrupted'
+              : activeVoiceState === 'error'
+                ? 'error'
+                : pendingApproval !== null ||
+                    activeSessionId !== null ||
+                    activeVoiceState === 'thinking' ||
+                    activeAgentStatus === 'queued' ||
+                    activeAgentStatus === 'planning' ||
+                    activeAgentStatus === 'awaiting_approval' ||
+                    activeAgentStatus === 'verifying'
+                  ? 'thinking'
+                  : activeAgentStatus === 'executing'
+                    ? 'working'
+                    : chatError ||
+                        echoError ||
+                        taskError ||
+                        voiceError ||
+                        snapshot?.state === 'failed' ||
+                        snapshot?.state === 'stopped'
+                      ? 'error'
+                      : 'idle';
 
   const latestAssistant =
     [...messages].reverse().find((m) => m.role === 'assistant') ?? null;
@@ -748,6 +1001,20 @@ export function App({ host = novaHost }: AppProps) {
           chatError={chatError}
           isStreaming={activeSessionId !== null}
           reasoningActive={reasoningActive}
+          voiceStatus={voiceStatus}
+          voiceRoute={voiceRoute}
+          liveTranscript={liveTranscript}
+          transcriptFinal={transcriptFinal}
+          voiceError={voiceError}
+          emergencyStopActive={emergencyStopActive}
+          onVoiceRouteChange={setVoiceRoute}
+          onEnableMicrophone={handleEnableMicrophone}
+          onStartRecording={handleStartRecording}
+          onStopRecording={handleStopRecording}
+          onCancelRecording={handleCancelRecording}
+          onCancelTranscription={handleCancelTranscription}
+          onStopSpeaking={handleStopSpeaking}
+          onSpeakText={handleSpeakText}
           onSendMessage={handleSendMessage}
           onStopGeneration={handleStopGeneration}
           onExpandDashboard={() => setShellMode('dashboard')}
@@ -770,7 +1037,7 @@ export function App({ host = novaHost }: AppProps) {
             <div>
               <div className="flex items-center gap-1.5 text-sm font-semibold tracking-wider text-zinc-100">
                 NOVA
-                <Badge tone="info">M3</Badge>
+                <Badge tone="info">M4</Badge>
               </div>
               <div className="text-[11px] capitalize text-zinc-400">
                 Orb: {effectiveOrbState}
@@ -806,9 +1073,9 @@ export function App({ host = novaHost }: AppProps) {
           <div className="rounded-lg border border-zinc-800/80 bg-zinc-900/50 p-2.5 text-[11px]">
             <div className="font-medium text-zinc-300">Live Orb Mapping</div>
             <div className="mt-1 space-y-0.5 text-zinc-400">
-              <div>Active: Idle · Thinking · Working · Error</div>
+              <div>Active: Idle · Recording · Transcribing</div>
               <div className="text-zinc-500">
-                Future M4: Listening · Speaking
+                Thinking · Working · Speaking · Error
               </div>
             </div>
           </div>
@@ -940,6 +1207,17 @@ export function App({ host = novaHost }: AppProps) {
             error={settingsError}
             onSave={handleSaveSettings}
             onTestConnectivity={handleTestConnectivity}
+            voiceStatus={voiceStatus}
+            voiceDevices={voiceDevices}
+            savingVoice={savingVoice}
+            testingAudio={testingAudio}
+            voiceError={voiceError}
+            lastAudioTest={lastAudioTest}
+            onConfigureVoiceInput={handleConfigureVoiceInput}
+            onConfigureVoiceOutput={handleConfigureVoiceOutput}
+            onRefreshVoiceDevices={handleRefreshVoiceDevices}
+            onConfigureWakeWord={handleConfigureWakeWord}
+            onTestAudio={handleTestAudio}
           />
         )}
       </main>

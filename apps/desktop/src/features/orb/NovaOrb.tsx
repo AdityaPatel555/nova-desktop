@@ -25,6 +25,18 @@ const ORB_META: Record<
     core: 'from-sky-300 via-cyan-400 to-blue-600',
     glow: 'shadow-[0_0_32px_rgba(56,189,248,0.45)]',
   },
+  recording: {
+    label: 'Recording',
+    ring: 'border-rose-400/90',
+    core: 'from-rose-400 via-amber-400 to-orange-600',
+    glow: 'shadow-[0_0_36px_rgba(251,113,133,0.52)]',
+  },
+  transcribing: {
+    label: 'Transcribing',
+    ring: 'border-violet-400/85',
+    core: 'from-violet-300 via-sky-400 to-indigo-700',
+    glow: 'shadow-[0_0_32px_rgba(167,139,250,0.46)]',
+  },
   thinking: {
     label: 'Thinking',
     ring: 'border-indigo-400/80',
@@ -43,6 +55,12 @@ const ORB_META: Record<
     core: 'from-teal-200 via-cyan-400 to-emerald-600',
     glow: 'shadow-[0_0_32px_rgba(45,212,191,0.45)]',
   },
+  interrupted: {
+    label: 'Interrupted',
+    ring: 'border-amber-400/85',
+    core: 'from-amber-300 via-orange-500 to-zinc-900',
+    glow: 'shadow-[0_0_28px_rgba(251,191,36,0.38)]',
+  },
   error: {
     label: 'Error',
     ring: 'border-rose-500/90',
@@ -60,23 +78,31 @@ export function NovaOrb({ state, size = 'md', onClick, simulated = false }: Nova
     state === 'idle'
       ? { scale: [1, 1.04, 1], opacity: [0.9, 1, 0.9] }
       : state === 'listening'
-        ? { scale: [1, 1.14, 1], opacity: [0.85, 1, 0.85] }
-        : state === 'thinking'
-          ? { rotate: [0, 360], scale: [0.98, 1.05, 0.98] }
-          : state === 'working'
-            ? { scale: [1, 1.08, 1] }
-            : state === 'speaking'
-              ? { scale: [1, 1.12, 0.96, 1.08, 1] }
-              : { scale: [1, 1.05, 1] };
+        ? { scale: [1, 1.12, 1], opacity: [0.85, 1, 0.85] }
+        : state === 'recording'
+          ? { scale: [1, 1.18, 0.96, 1.16, 1], opacity: [0.9, 1, 0.9] }
+          : state === 'transcribing'
+            ? { rotate: [0, 180, 360], scale: [1, 1.08, 1] }
+            : state === 'thinking'
+              ? { rotate: [0, 360], scale: [0.98, 1.05, 0.98] }
+              : state === 'working'
+                ? { scale: [1, 1.08, 1] }
+                : state === 'speaking'
+                  ? { scale: [1, 1.12, 0.96, 1.08, 1] }
+                  : state === 'interrupted'
+                    ? { scale: [1, 1.02, 1], opacity: [0.75, 0.95, 0.75] }
+                    : { scale: [1, 1.05, 1] };
 
   const duration =
     state === 'idle'
       ? 3.6
       : state === 'thinking'
         ? 4.0
-        : state === 'speaking'
-          ? 1.1
-          : 1.4;
+        : state === 'recording'
+          ? 0.9
+          : state === 'speaking' || state === 'transcribing'
+            ? 1.1
+            : 1.4;
 
   return (
     <button
@@ -108,8 +134,11 @@ export function NovaOrb({ state, size = 'md', onClick, simulated = false }: Nova
 export const ALL_ORB_STATES: OrbState[] = [
   'idle',
   'listening',
+  'recording',
+  'transcribing',
   'thinking',
   'working',
   'speaking',
+  'interrupted',
   'error',
 ];

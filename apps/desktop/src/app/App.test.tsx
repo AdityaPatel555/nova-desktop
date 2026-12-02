@@ -7,6 +7,7 @@ import type {
   EventEnvelope,
   ModelSettings,
   ServiceSnapshot,
+  VoiceStatusResponse,
 } from '@/types/nova';
 
 function makeSnapshot(overrides: Partial<ServiceSnapshot> = {}): ServiceSnapshot {
@@ -64,6 +65,44 @@ function createMockHost(
   let eventCb: ((evt: EventEnvelope) => void) | null = null;
   const convList = [...initialConversations];
   let mockEmergencyStop = false;
+  let mockVoiceStatus: VoiceStatusResponse = {
+    state: 'idle',
+    microphone_status: 'off',
+    epoch: 0,
+    active_recording_id: null,
+    active_speech_id: null,
+    active_task_id: null,
+    active_session_id: null,
+    last_error: null,
+    preferences: {
+      voice_enabled: true,
+      microphone_enabled: false,
+      input_device_id: null,
+      input_device_name: null,
+      output_device_id: null,
+      output_device_name: null,
+      stt_model: 'small.en',
+      stt_language: 'en',
+      tts_voice: 'af_heart',
+      tts_speed: 1.0,
+      auto_speak_responses: true,
+      wake_word_enabled: false,
+      wake_word_model_path: null,
+      vad_silence_ms: 900,
+      max_record_sec: 25,
+    },
+    tts_assets_ready: true,
+    available_tts_voices: ['af_heart', 'af_bella', 'am_adam'],
+    wake_word: {
+      available: false,
+      enabled: false,
+      running: false,
+      phrase: 'Hey NOVA',
+      provider: 'openwakeword',
+      license_status: 'model_missing',
+      reason: 'No verified open-source "Hey NOVA" wake-word model is bundled.',
+    },
+  };
 
   const host: NovaHostApi = {
     getServiceSnapshot: vi.fn().mockResolvedValue(snapshot),
@@ -314,6 +353,149 @@ function createMockHost(
       audit_events: [],
     }),
     resolveTaskApproval: vi.fn().mockResolvedValue({ resolved: true, invocation_id: 'inv_2' }),
+    voiceGetStatus: vi.fn().mockImplementation(async () => ({ ...mockVoiceStatus })),
+    voiceListDevices: vi.fn().mockResolvedValue({
+      inputs: [
+        {
+          id: '0',
+          name: 'Microphone Array (Intel Smart Sound)',
+          kind: 'input',
+          host_api: 'Windows WASAPI',
+          max_channels: 2,
+          default_sample_rate: 48000,
+          is_default: true,
+        },
+      ],
+      outputs: [
+        {
+          id: '1',
+          name: 'Speaker (Realtek Audio)',
+          kind: 'output',
+          host_api: 'Windows WASAPI',
+          max_channels: 2,
+          default_sample_rate: 48000,
+          is_default: true,
+        },
+      ],
+      default_input: {
+        id: '0',
+        name: 'Microphone Array (Intel Smart Sound)',
+        kind: 'input',
+        host_api: 'Windows WASAPI',
+        max_channels: 2,
+        default_sample_rate: 48000,
+        is_default: true,
+      },
+      default_output: {
+        id: '1',
+        name: 'Speaker (Realtek Audio)',
+        kind: 'output',
+        host_api: 'Windows WASAPI',
+        max_channels: 2,
+        default_sample_rate: 48000,
+        is_default: true,
+      },
+    }),
+    voiceConfigureInput: vi.fn().mockImplementation(async (patch) => {
+      mockVoiceStatus = {
+        ...mockVoiceStatus,
+        preferences: {
+          ...mockVoiceStatus.preferences,
+          ...patch,
+        },
+      };
+      return { ...mockVoiceStatus };
+    }),
+    voiceConfigureOutput: vi.fn().mockImplementation(async (patch) => {
+      mockVoiceStatus = {
+        ...mockVoiceStatus,
+        preferences: {
+          ...mockVoiceStatus.preferences,
+          ...patch,
+        },
+      };
+      return { ...mockVoiceStatus };
+    }),
+    voiceRecordingStart: vi.fn().mockImplementation(async () => {
+      mockVoiceStatus = {
+        ...mockVoiceStatus,
+        state: 'recording',
+        microphone_status: 'recording',
+        active_recording_id: 'rec_ui_1',
+      };
+      return {
+        recording_id: 'rec_ui_1',
+        epoch: 1,
+        input_device: {
+          id: '0',
+          name: 'Microphone Array (Intel Smart Sound)',
+          kind: 'input',
+          host_api: 'Windows WASAPI',
+          max_channels: 2,
+          default_sample_rate: 48000,
+          is_default: true,
+        },
+        state: 'recording',
+      };
+    }),
+    voiceRecordingStop: vi.fn().mockImplementation(async () => {
+      mockVoiceStatus = {
+        ...mockVoiceStatus,
+        state: 'transcribing',
+        microphone_status: 'processing',
+      };
+      return {
+        recording_id: 'rec_ui_1',
+        audio_duration_ms: 1200,
+        transcribing: true,
+      };
+    }),
+    voiceRecordingCancel: vi.fn().mockImplementation(async () => {
+      mockVoiceStatus = {
+        ...mockVoiceStatus,
+        state: 'idle',
+        microphone_status: 'off',
+        active_recording_id: null,
+      };
+      return { cancelled: true, recording_id: 'rec_ui_1' };
+    }),
+    voiceTranscriptionCancel: vi.fn().mockImplementation(async () => {
+      mockVoiceStatus = {
+        ...mockVoiceStatus,
+        state: 'idle',
+        microphone_status: 'off',
+        active_recording_id: null,
+      };
+      return { cancelled: true, recording_id: 'rec_ui_1' };
+    }),
+    voiceSpeechSpeak: vi.fn().mockImplementation(async () => {
+      mockVoiceStatus = {
+        ...mockVoiceStatus,
+        state: 'speaking',
+        microphone_status: 'speaking',
+        active_speech_id: 'sp_ui_1',
+      };
+      return { speech_id: 'sp_ui_1', voice: 'af_heart', speed: 1.0, state: 'speaking' };
+    }),
+    voiceSpeechStop: vi.fn().mockImplementation(async () => {
+      mockVoiceStatus = {
+        ...mockVoiceStatus,
+        state: 'idle',
+        microphone_status: 'off',
+        active_speech_id: null,
+      };
+      return { stopped: true, speech_id: 'sp_ui_1' };
+    }),
+    voiceWakeWordConfigure: vi
+      .fn()
+      .mockRejectedValue(new Error('[WAKE_WORD_UNAVAILABLE] No Hey NOVA model bundled.')),
+    voiceAudioTest: vi.fn().mockResolvedValue({
+      action: 'speaker_test',
+      passed: true,
+      engine: 'kokoro_onnx',
+      playback_ms: 410,
+      total_ms: 480,
+    }),
     onServiceStatus: vi.fn().mockResolvedValue(() => {}),
     onServiceEvent: vi.fn().mockImplementation(async (cb) => {
       eventCb = cb;
@@ -812,6 +994,95 @@ describe('NOVA M2 Desktop Shell', () => {
         invocationId: 'inv_proj_test',
         approved: false,
       });
+    });
+  });
+
+  it('supports M4 Compact Orb voice push-to-talk, transcript display, Speaking interruption, and honest Voice Settings', async () => {
+    const { host, emitEvent } = createMockHost(makeSnapshot());
+    render(<App host={host} />);
+
+    // Open Compact Orb Panel
+    await waitFor(() => {
+      expect(host.voiceGetStatus).toHaveBeenCalled();
+    });
+    fireEvent.click(screen.getByRole('button', { name: /Compact Orb Panel/i }));
+
+    // Mic starts explicitly disabled by default
+    await waitFor(() => {
+      expect(screen.getByText('Mic Off')).toBeInTheDocument();
+    });
+    expect(screen.getByRole('button', { name: /Enable Mic/i })).toBeInTheDocument();
+
+    // Explicit user opt-in enables microphone and exposes Push to Talk
+    fireEvent.click(screen.getByRole('button', { name: /Enable Mic/i }));
+    await waitFor(() => {
+      expect(host.voiceConfigureInput).toHaveBeenCalledWith({ microphone_enabled: true });
+      expect(screen.getByRole('button', { name: /Push to Talk/i })).toBeInTheDocument();
+    });
+
+    // Start recording -> Orb reflects Recording state
+    fireEvent.click(screen.getByRole('button', { name: /Push to Talk/i }));
+    await waitFor(() => {
+      expect(host.voiceRecordingStart).toHaveBeenCalled();
+      expect(screen.getByRole('button', { name: /NOVA orb state: Recording/i })).toBeInTheDocument();
+    });
+
+    // Stop recording -> Transcribing -> transcript event -> Speaking -> Stop Speaking interrupt
+    fireEvent.click(screen.getByRole('button', { name: /Stop & Send/i }));
+    await waitFor(() => {
+      expect(host.voiceRecordingStop).toHaveBeenCalled();
+      expect(screen.getByRole('button', { name: /NOVA orb state: Transcribing/i })).toBeInTheDocument();
+    });
+
+    act(() => {
+      emitEvent({
+        protocol_version: '1.1',
+        event: 'voice.transcript.final',
+        sequence: 30,
+        correlation_id: 'v_1',
+        payload: { recording_id: 'rec_ui_1', text: 'Summarize the README cleanly.' },
+      });
+      emitEvent({
+        protocol_version: '1.1',
+        event: 'voice.state.changed',
+        sequence: 31,
+        correlation_id: 'v_1',
+        payload: {
+          state: 'speaking',
+          previous_state: 'thinking',
+          microphone_status: 'speaking',
+          epoch: 2,
+          reason: 'speech_started',
+          active_speech_id: 'sp_ui_1',
+        },
+      });
+    });
+
+    await waitFor(() => {
+      expect(screen.getByText('Summarize the README cleanly.')).toBeInTheDocument();
+      expect(screen.getByRole('button', { name: /NOVA orb state: Speaking/i })).toBeInTheDocument();
+      expect(screen.getByRole('button', { name: /Stop Speaking/i })).toBeInTheDocument();
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: /Stop Speaking/i }));
+    await waitFor(() => {
+      expect(host.voiceSpeechStop).toHaveBeenCalled();
+      expect(screen.getByRole('button', { name: /NOVA orb state: Idle/i })).toBeInTheDocument();
+    });
+
+    // Switch back to Dashboard -> Settings tab and verify Voice & Audio card + Wake-Word honest unavailable badge
+    fireEvent.click(screen.getByRole('button', { name: /Dashboard/i }));
+    fireEvent.click(screen.getByRole('button', { name: 'Settings' }));
+    await waitFor(() => {
+      expect(screen.getByText(/Local Voice & Speech Engine \(M4\)/i)).toBeInTheDocument();
+      expect(screen.getByText('Unavailable')).toBeInTheDocument();
+      expect(screen.getByText(/Kokoro TTS Ready/i)).toBeInTheDocument();
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: /Test Speaker/i }));
+    await waitFor(() => {
+      expect(host.voiceAudioTest).toHaveBeenCalledWith({ action: 'speaker_test' });
+      expect(screen.getByText(/Speaker test \(kokoro_onnx\): played 410ms cleanly/i)).toBeInTheDocument();
     });
   });
 });

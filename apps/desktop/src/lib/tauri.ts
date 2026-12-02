@@ -24,6 +24,17 @@ import type {
   ShortcutStatus,
   SubmitConversationResponse,
   ToolsListResponse,
+  VoiceAudioTestResponse,
+  VoiceCancelResponse,
+  VoiceDevicesResponse,
+  VoiceInputPatch,
+  VoiceOutputPatch,
+  VoiceRecordingStartResponse,
+  VoiceRecordingStopResponse,
+  VoiceRoute,
+  VoiceSpeechSpeakResponse,
+  VoiceSpeechStopResponse,
+  VoiceStatusResponse,
   WorkspaceRootsResponse,
 } from '@/types/nova';
 
@@ -98,6 +109,45 @@ export interface NovaHostApi {
     approved: boolean;
     reason?: string;
   }) => Promise<Record<string, unknown>>;
+  voiceGetStatus: () => Promise<VoiceStatusResponse>;
+  voiceListDevices: () => Promise<VoiceDevicesResponse>;
+  voiceConfigureInput: (patch: VoiceInputPatch) => Promise<VoiceStatusResponse>;
+  voiceConfigureOutput: (patch: VoiceOutputPatch) => Promise<VoiceStatusResponse>;
+  voiceRecordingStart: (opts?: {
+    mode?: 'push_to_talk' | 'utterance';
+    route?: VoiceRoute | 'transcribe_only';
+    autoSubmit?: boolean;
+    conversationId?: string;
+    thinkingEnabled?: boolean;
+  }) => Promise<VoiceRecordingStartResponse>;
+  voiceRecordingStop: (recordingId?: string) => Promise<VoiceRecordingStopResponse>;
+  voiceRecordingCancel: (opts?: {
+    recordingId?: string;
+    reason?: string;
+  }) => Promise<VoiceCancelResponse>;
+  voiceTranscriptionCancel: (opts?: {
+    recordingId?: string;
+    reason?: string;
+  }) => Promise<VoiceCancelResponse>;
+  voiceSpeechSpeak: (opts: {
+    text: string;
+    voice?: string;
+    speed?: number;
+    interruptExisting?: boolean;
+  }) => Promise<VoiceSpeechSpeakResponse>;
+  voiceSpeechStop: (opts?: {
+    speechId?: string;
+    reason?: string;
+  }) => Promise<VoiceSpeechStopResponse>;
+  voiceWakeWordConfigure: (
+    enabled: boolean,
+    modelPath?: string,
+  ) => Promise<VoiceStatusResponse>;
+  voiceAudioTest: (opts?: {
+    action?: 'mic_level' | 'speaker_test';
+    text?: string;
+    durationMs?: number;
+  }) => Promise<VoiceAudioTestResponse>;
   onServiceStatus: (cb: (snapshot: ServiceSnapshot) => void) => Promise<UnlistenFn>;
   onServiceEvent: (cb: (event: EventEnvelope) => void) => Promise<UnlistenFn>;
   onShortcutTriggered: (cb: () => void) => Promise<UnlistenFn>;
@@ -163,6 +213,55 @@ export const novaHost: NovaHostApi = {
       invocationId: opts.invocationId,
       approved: opts.approved,
       reason: opts.reason,
+    }),
+  voiceGetStatus: () => invoke<VoiceStatusResponse>('voice_get_status'),
+  voiceListDevices: () => invoke<VoiceDevicesResponse>('voice_list_devices'),
+  voiceConfigureInput: (patch) =>
+    invoke<VoiceStatusResponse>('voice_configure_input', { patch }),
+  voiceConfigureOutput: (patch) =>
+    invoke<VoiceStatusResponse>('voice_configure_output', { patch }),
+  voiceRecordingStart: (opts) =>
+    invoke<VoiceRecordingStartResponse>('voice_recording_start', {
+      mode: opts?.mode,
+      route: opts?.route,
+      autoSubmit: opts?.autoSubmit,
+      conversationId: opts?.conversationId,
+      thinkingEnabled: opts?.thinkingEnabled,
+    }),
+  voiceRecordingStop: (recordingId) =>
+    invoke<VoiceRecordingStopResponse>('voice_recording_stop', { recordingId }),
+  voiceRecordingCancel: (opts) =>
+    invoke<VoiceCancelResponse>('voice_recording_cancel', {
+      recordingId: opts?.recordingId,
+      reason: opts?.reason,
+    }),
+  voiceTranscriptionCancel: (opts) =>
+    invoke<VoiceCancelResponse>('voice_transcription_cancel', {
+      recordingId: opts?.recordingId,
+      reason: opts?.reason,
+    }),
+  voiceSpeechSpeak: (opts) =>
+    invoke<VoiceSpeechSpeakResponse>('voice_speech_speak', {
+      text: opts.text,
+      voice: opts.voice,
+      speed: opts.speed,
+      interruptExisting: opts.interruptExisting,
+    }),
+  voiceSpeechStop: (opts) =>
+    invoke<VoiceSpeechStopResponse>('voice_speech_stop', {
+      speechId: opts?.speechId,
+      reason: opts?.reason,
+    }),
+  voiceWakeWordConfigure: (enabled, modelPath) =>
+    invoke<VoiceStatusResponse>('voice_wake_word_configure', {
+      enabled,
+      modelPath,
+    }),
+  voiceAudioTest: (opts) =>
+    invoke<VoiceAudioTestResponse>('voice_audio_test', {
+      action: opts?.action,
+      text: opts?.text,
+      durationMs: opts?.durationMs,
     }),
   onServiceStatus: (cb) => listen<ServiceSnapshot>('nova://service-status', (e) => cb(e.payload)),
   onServiceEvent: (cb) => listen<EventEnvelope>('nova://service-event', (e) => cb(e.payload)),

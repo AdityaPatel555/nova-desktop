@@ -1,9 +1,12 @@
 export type OrbState =
   | 'idle'
   | 'listening'
+  | 'recording'
+  | 'transcribing'
   | 'thinking'
   | 'working'
   | 'speaking'
+  | 'interrupted'
   | 'error';
 
 export type SupervisorState =
@@ -381,4 +384,150 @@ export interface PendingApprovalPrompt {
   risk_level: RiskLevel | string;
   reversible: boolean;
   execution_details?: ApprovalExecutionDetails | null;
+}
+
+// --- M4 Voice Interaction & Local Speech Types ---
+
+export type VoiceRoute = 'agent' | 'chat';
+
+export type VoiceStateType =
+  | 'idle'
+  | 'wake_listening'
+  | 'recording'
+  | 'transcribing'
+  | 'thinking'
+  | 'speaking'
+  | 'interrupted'
+  | 'cancelled'
+  | 'error';
+
+export type MicrophoneStatusType =
+  | 'off'
+  | 'wake_listening'
+  | 'recording'
+  | 'processing'
+  | 'speaking'
+  | 'error';
+
+export interface AudioDeviceInfo {
+  id: string;
+  name: string;
+  kind: 'input' | 'output' | string;
+  host_api: string;
+  max_channels: number;
+  default_sample_rate: number;
+  is_default: boolean;
+}
+
+export interface VoiceDevicesResponse {
+  inputs: AudioDeviceInfo[];
+  outputs: AudioDeviceInfo[];
+  default_input: AudioDeviceInfo | null;
+  default_output: AudioDeviceInfo | null;
+}
+
+export interface VoicePreferences {
+  voice_enabled: boolean;
+  microphone_enabled: boolean;
+  input_device_id: string | null;
+  input_device_name: string | null;
+  output_device_id: string | null;
+  output_device_name: string | null;
+  stt_model: 'tiny.en' | 'base.en' | 'small.en' | 'base' | 'small' | string;
+  stt_language: string;
+  tts_voice: string;
+  tts_speed: number;
+  auto_speak_responses: boolean;
+  wake_word_enabled: boolean;
+  wake_word_model_path: string | null;
+  vad_silence_ms: number;
+  max_record_sec: number;
+}
+
+export interface VoiceInputPatch {
+  voice_enabled?: boolean;
+  microphone_enabled?: boolean;
+  input_device_id?: string | null;
+  input_device_name?: string | null;
+  stt_model?: string;
+  stt_language?: string;
+  vad_silence_ms?: number;
+  max_record_sec?: number;
+}
+
+export interface VoiceOutputPatch {
+  output_device_id?: string | null;
+  output_device_name?: string | null;
+  tts_voice?: string;
+  tts_speed?: number;
+  auto_speak_responses?: boolean;
+}
+
+export interface VoiceWakeWordStatus {
+  available: boolean;
+  enabled: boolean;
+  running: boolean;
+  phrase: string;
+  provider: string;
+  license_status: string;
+  reason: string | null;
+}
+
+export interface VoiceStatusResponse {
+  state: VoiceStateType | string;
+  microphone_status: MicrophoneStatusType | string;
+  epoch: number;
+  active_recording_id: string | null;
+  active_speech_id: string | null;
+  active_task_id: string | null;
+  active_session_id: string | null;
+  last_error: string | null;
+  preferences: VoicePreferences;
+  tts_assets_ready: boolean;
+  available_tts_voices: string[];
+  wake_word: VoiceWakeWordStatus;
+  licenses?: Record<string, unknown>;
+  last_metrics?: Record<string, unknown>;
+}
+
+export interface VoiceRecordingStartResponse {
+  recording_id: string;
+  epoch: number;
+  input_device: AudioDeviceInfo;
+  state: string;
+}
+
+export interface VoiceRecordingStopResponse {
+  recording_id: string;
+  audio_duration_ms: number;
+  transcribing: boolean;
+}
+
+export interface VoiceCancelResponse {
+  cancelled: boolean;
+  recording_id: string | null;
+}
+
+export interface VoiceSpeechSpeakResponse {
+  speech_id: string;
+  voice: string;
+  speed: number;
+  state: string;
+}
+
+export interface VoiceSpeechStopResponse {
+  stopped: boolean;
+  speech_id: string | null;
+}
+
+export interface VoiceAudioTestResponse {
+  action: 'mic_level' | 'speaker_test' | string;
+  passed: boolean;
+  device_name?: string | null;
+  duration_ms?: number | null;
+  rms_level?: number | null;
+  peak_level?: number | null;
+  engine?: string | null;
+  playback_ms?: number | null;
+  total_ms?: number | null;
 }

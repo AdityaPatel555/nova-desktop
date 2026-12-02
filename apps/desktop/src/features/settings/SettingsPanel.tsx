@@ -3,11 +3,17 @@ import { BrainCircuit, CheckCircle2, Cpu, RefreshCw, Save } from 'lucide-react';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Card } from '@/components/ui/card';
+import { VoiceSettingsCard } from './VoiceSettingsCard';
 import type {
   ModelInspectResponse,
   ModelSettings,
   OllamaStatus,
   SettingsPatch,
+  VoiceAudioTestResponse,
+  VoiceDevicesResponse,
+  VoiceInputPatch,
+  VoiceOutputPatch,
+  VoiceStatusResponse,
 } from '@/types/nova';
 
 interface SettingsPanelProps {
@@ -19,6 +25,17 @@ interface SettingsPanelProps {
   error: string | null;
   onSave: (patch: SettingsPatch) => Promise<void>;
   onTestConnectivity: (model?: string) => Promise<void>;
+  voiceStatus?: VoiceStatusResponse | null;
+  voiceDevices?: VoiceDevicesResponse | null;
+  savingVoice?: boolean;
+  testingAudio?: boolean;
+  voiceError?: string | null;
+  lastAudioTest?: VoiceAudioTestResponse | null;
+  onConfigureVoiceInput?: (patch: VoiceInputPatch) => Promise<void>;
+  onConfigureVoiceOutput?: (patch: VoiceOutputPatch) => Promise<void>;
+  onRefreshVoiceDevices?: () => Promise<void>;
+  onConfigureWakeWord?: (enabled: boolean) => Promise<void>;
+  onTestAudio?: (action: 'mic_level' | 'speaker_test') => Promise<void>;
 }
 
 export function SettingsPanel({
@@ -30,6 +47,17 @@ export function SettingsPanel({
   error,
   onSave,
   onTestConnectivity,
+  voiceStatus = null,
+  voiceDevices = null,
+  savingVoice = false,
+  testingAudio = false,
+  voiceError = null,
+  lastAudioTest = null,
+  onConfigureVoiceInput,
+  onConfigureVoiceOutput,
+  onRefreshVoiceDevices,
+  onConfigureWakeWord,
+  onTestAudio,
 }: SettingsPanelProps) {
   const [model, setModel] = useState(settings?.model ?? 'qwen3.5:9b');
   const [host, setHost] = useState(settings?.host ?? 'http://localhost:11434');
@@ -306,6 +334,26 @@ export function SettingsPanel({
           </div>
         </form>
       </Card>
+
+      {onConfigureVoiceInput &&
+        onConfigureVoiceOutput &&
+        onRefreshVoiceDevices &&
+        onConfigureWakeWord &&
+        onTestAudio && (
+          <VoiceSettingsCard
+            voiceStatus={voiceStatus}
+            voiceDevices={voiceDevices}
+            savingVoice={savingVoice}
+            testingAudio={testingAudio}
+            voiceError={voiceError}
+            lastAudioTest={lastAudioTest}
+            onConfigureInput={onConfigureVoiceInput}
+            onConfigureOutput={onConfigureVoiceOutput}
+            onRefreshDevices={onRefreshVoiceDevices}
+            onConfigureWakeWord={onConfigureWakeWord}
+            onTestAudio={onTestAudio}
+          />
+        )}
     </div>
   );
 }
