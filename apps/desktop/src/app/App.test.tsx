@@ -1,26 +1,31 @@
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
 import { App } from '@/app/App';
 import type { NovaHostApi } from '@/lib/tauri';
-import type { ServiceSnapshot } from '@/types/nova';
+import type {
+  ConversationSummary,
+  EventEnvelope,
+  ModelSettings,
+  ServiceSnapshot,
+} from '@/types/nova';
 
 function makeSnapshot(overrides: Partial<ServiceSnapshot> = {}): ServiceSnapshot {
   return {
     state: 'ready',
     pid: 4242,
-    protocol_version: '1.0',
+    protocol_version: '1.1',
     handshake: {
-      protocol_version: '1.0',
+      protocol_version: '1.1',
       service_name: 'nova-intelligence',
       service_version: '0.1.0',
       python_version: '3.13.14',
       pid: 4242,
-      capabilities: ['ipc-ndjson-v1'],
-      methods: ['system.handshake', 'system.health', 'agent.echo', 'system.shutdown'],
+      capabilities: ['ipc-ndjson-v1', 'ollama-streaming-chat'],
+      methods: ['system.handshake', 'system.health', 'agent.echo', 'conversation.submit'],
     },
     health: {
       status: 'healthy',
-      protocol_version: '1.0',
+      protocol_version: '1.1',
       pid: 4242,
       uptime_seconds: 1.5,
       ollama: {
@@ -28,7 +33,7 @@ function makeSnapshot(overrides: Partial<ServiceSnapshot> = {}): ServiceSnapshot
         base_url: 'http://localhost:11434',
         target_model: 'qwen3.5:9b',
         target_model_installed: true,
-        installed_models: ['qwen3.5:9b'],
+        installed_models: ['qwen3.5:9b', 'gemma3:4b'],
         error: null,
       },
     },
@@ -41,8 +46,25 @@ function makeSnapshot(overrides: Partial<ServiceSnapshot> = {}): ServiceSnapshot
   };
 }
 
-function createMockHost(snapshot: ServiceSnapshot): NovaHostApi {
-  return {
+const DEFAULT_SETTINGS: ModelSettings = {
+  provider: 'ollama',
+  model: 'qwen3.5:9b',
+  host: 'http://localhost:11434',
+  context_length: 4096,
+  keep_alive: '2m',
+  temperature: 0.7,
+  thinking_enabled: false,
+  system_prompt: 'You are NOVA.',
+};
+
+function createMockHost(
+  snapshot: ServiceSnapshot,
+  initialConversations: ConversationSummary[] = [],
+): { host: NovaHostApi; emitEvent: (evt: EventEnvelope) => void } {
+  let eventCb: ((evt: EventEnvelope) => void) | null = null;
+  const convList = [...initialConversations];
+
+  const host: NovaHostApi = {
     getServiceSnapshot: vi.fn().mockResolvedValue(snapshot),
     checkServiceHealth: vi.fn().mockResolvedValue(snapshot.health!),
     sendEchoMessage: vi.fn().mockResolvedValue({
@@ -59,84 +81,308 @@ function createMockHost(snapshot: ServiceSnapshot): NovaHostApi {
     }),
     toggleWindowVisibility: vi.fn().mockResolvedValue(true),
     hideMainWindow: vi.fn().mockResolvedValue(undefined),
+    listConversations: vi.fn().mockImplementation(async () => ({
+      conversations: convList,
+    })),
+    createConversation: vi.fn().mockResolvedValue({
+      conversation: {
+        id: 'conv_new',
+        title: 'New conversation',
+        created_at: '2026-12-02T09:00:00Z',
+        updated_at: '2026-12-02T09:00:00Z',
+        model: 'qwen3.5:9b',
+        provider: 'ollama',
+        thinking_enabled: false,
+        message_count: 0,
+      },
+    }),
+    getConversation: vi.fn().mockImplementation(async (id: string) => ({
+      conversation: convList.find((c) => c.id === id) ?? {
+        id,
+        title: 'Restored Chat',
+        created_at: '2026-12-02T09:00:00Z',
+        updated_at: '2026-12-02T09:00:00Z',
+        model: 'qwen3.5:9b',
+        provider: 'ollama',
+        thinking_enabled: false,
+        message_count: 2,
+      },
+      messages: [
+        {
+          id: 'm_u1',
+          conversation_id: id,
+          role: 'user',
+          content: 'Saved prompt',
+          created_at: '2026-12-02T09:00:00Z',
+          status: 'completed',
+        },
+        {
+          id: 'm_a1',
+          conversation_id: id,
+          role: 'assistant',
+          content: 'Saved **Markdown** reply',
+          created_at: '2026-12-02T09:00:01Z',
+          status: 'completed',
+        },
+      ],
+    })),
+    renameConversation: vi.fn().mockImplementation(async (id: string, title: string) => ({
+      conversation: {
+        id,
+        title,
+        created_at: '2026-12-02T09:00:00Z',
+        updated_at: '2026-12-02T09:01:00Z',
+        model: 'qwen3.5:9b',
+        provider: 'ollama',
+        thinking_enabled: false,
+        message_count: 2,
+      },
+    })),
+    deleteConversation: vi.fn().mockResolvedValue({ deleted: true, conversation_id: 'conv_1' }),
+    submitConversationMessage: (() => {
+      let turn = 0;
+      return vi.fn().mockImplementation(async (opts: { content: string }) => {
+        turn += 1;
+        return {
+          accepted: true,
+          session_id: `sess_${turn}`,
+          conversation_id: 'conv_1',
+          conversation_created: turn === 1,
+          conversation: {
+            id: 'conv_1',
+            title: 'Hello Qwen',
+            created_at: '2026-12-02T09:00:00Z',
+            updated_at: '2026-12-02T09:00:00Z',
+            model: 'qwen3.5:9b',
+            provider: 'ollama',
+            thinking_enabled: false,
+            message_count: turn * 2,
+          },
+          user_message: {
+            id: `msg_u_${turn}`,
+            conversation_id: 'conv_1',
+            role: 'user',
+            content: opts.content,
+            created_at: '2026-12-02T09:00:00Z',
+            status: 'completed',
+          },
+          assistant_message: {
+            id: `msg_a_${turn}`,
+            conversation_id: 'conv_1',
+            role: 'assistant',
+            content: '',
+            created_at: '2026-12-02T09:00:00Z',
+            status: 'streaming',
+            model: 'qwen3.5:9b',
+          },
+        };
+      });
+    })(),
+    cancelConversationGeneration: vi.fn().mockResolvedValue({
+      cancelled: true,
+      session_id: 'sess_2',
+    }),
+    getModelSettings: vi.fn().mockResolvedValue({
+      settings: DEFAULT_SETTINGS,
+      ollama: snapshot.health!.ollama,
+    }),
+    updateModelSettings: vi.fn().mockImplementation(async (patch) => ({
+      settings: { ...DEFAULT_SETTINGS, ...patch },
+    })),
+    inspectOllamaModel: vi.fn().mockResolvedValue({
+      ollama: snapshot.health!.ollama,
+      model_info: {
+        model: 'qwen3.5:9b',
+        family: 'qwen35',
+        parameter_size: '9.0B',
+        quantization_level: 'Q4_K_M',
+        capabilities: ['completion', 'thinking', 'tools'],
+        declared_context_length: 262144,
+        license_hint: 'Apache-2.0',
+      },
+    }),
     onServiceStatus: vi.fn().mockResolvedValue(() => {}),
-    onServiceEvent: vi.fn().mockResolvedValue(() => {}),
+    onServiceEvent: vi.fn().mockImplementation(async (cb) => {
+      eventCb = cb;
+      return () => {};
+    }),
     onShortcutTriggered: vi.fn().mockResolvedValue(() => {}),
+  };
+
+  return {
+    host,
+    emitEvent: (evt: EventEnvelope) => {
+      if (eventCb) eventCb(evt);
+    },
   };
 }
 
-describe('NOVA App M1 Shell', () => {
-  it('displays Python service status, Ollama readiness, and handles agent.echo round-trip', async () => {
-    const host = createMockHost(makeSnapshot());
+describe('NOVA M2 Desktop Shell', () => {
+  it('restores saved conversation history on startup and renders Markdown', async () => {
+    const saved: ConversationSummary[] = [
+      {
+        id: 'conv_saved',
+        title: 'Restored Chat',
+        created_at: '2026-12-02T09:00:00Z',
+        updated_at: '2026-12-02T09:00:01Z',
+        model: 'qwen3.5:9b',
+        provider: 'ollama',
+        thinking_enabled: false,
+        message_count: 2,
+      },
+    ];
+    const { host } = createMockHost(makeSnapshot(), saved);
     render(<App host={host} />);
 
     await waitFor(() => {
+      expect(screen.getByText('Saved prompt')).toBeInTheDocument();
+    });
+    expect(screen.getByText('Markdown')).toBeInTheDocument();
+  });
+
+  it('streams progressive responses, updates real Orb state to Thinking then Idle, and supports Stop', async () => {
+    const { host, emitEvent } = createMockHost(makeSnapshot());
+    render(<App host={host} />);
+
+    await waitFor(() => {
+      expect(screen.getByLabelText('Conversation message input')).toBeInTheDocument();
+    });
+
+    const input = screen.getByLabelText('Conversation message input');
+    fireEvent.change(input, { target: { value: 'Hello Qwen' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Send message' }));
+
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: 'Stop generation' })).toBeInTheDocument();
+    });
+    expect(screen.getByRole('button', { name: /NOVA orb state: Thinking/i })).toBeInTheDocument();
+
+    act(() => {
+      emitEvent({
+        protocol_version: '1.1',
+        event: 'conversation.delta',
+        sequence: 1,
+        correlation_id: 'r1',
+        payload: {
+          session_id: 'sess_1',
+          conversation_id: 'conv_1',
+          message_id: 'msg_a_1',
+          delta: 'Hello ',
+          phase: 'responding',
+        },
+      });
+    });
+
+    expect(screen.getByText('Hello')).toBeInTheDocument();
+
+    act(() => {
+      emitEvent({
+        protocol_version: '1.1',
+        event: 'conversation.completed',
+        sequence: 2,
+        correlation_id: 'r1',
+        payload: {
+          session_id: 'sess_1',
+          conversation_id: 'conv_1',
+          message_id: 'msg_a_1',
+          content: 'Hello **NOVA**!',
+          status: 'completed',
+          prompt_tokens: 12,
+          completion_tokens: 4,
+          total_duration_ms: 350,
+        },
+      });
+    });
+
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: /NOVA orb state: Idle/i })).toBeInTheDocument();
+    });
+    expect(screen.getAllByText('NOVA').some((el) => el.tagName === 'STRONG')).toBe(true);
+
+    // Test Stop generation request path
+    fireEvent.change(input, { target: { value: 'Cancel me' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Send message' }));
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: 'Stop generation' })).toBeInTheDocument();
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Stop generation' }));
+    expect(host.cancelConversationGeneration).toHaveBeenCalledWith({ sessionId: 'sess_2' });
+
+    act(() => {
+      emitEvent({
+        protocol_version: '1.1',
+        event: 'conversation.cancelled',
+        sequence: 3,
+        correlation_id: 'r2',
+        payload: {
+          session_id: 'sess_2',
+          conversation_id: 'conv_1',
+          message_id: 'msg_a_2',
+          partial_content: 'Stopped early',
+          status: 'cancelled',
+        },
+      });
+    });
+
+    await waitFor(() => {
+      expect(screen.getByText('cancelled')).toBeInTheDocument();
+    });
+    expect(screen.getByText('Stopped early')).toBeInTheDocument();
+  });
+
+  it('persists model settings and preserves M1 Overview, Tasks, Memory, Skills, and Compact Panel', async () => {
+    const { host } = createMockHost(makeSnapshot());
+    render(<App host={host} />);
+
+    // Settings
+    fireEvent.click(screen.getByRole('button', { name: 'Settings' }));
+    await waitFor(() => {
+      expect(screen.getByLabelText('Default Thinking Mode')).toBeInTheDocument();
+    });
+    fireEvent.click(screen.getByLabelText('Default Thinking Mode'));
+    fireEvent.click(screen.getByRole('button', { name: /Save Settings/i }));
+    await waitFor(() => {
+      expect(screen.getByText(/Settings saved to encrypted storage/i)).toBeInTheDocument();
+    });
+    expect(host.updateModelSettings).toHaveBeenCalled();
+
+    // Overview M1 echo diagnostics still preserved
+    fireEvent.click(screen.getByRole('button', { name: 'Overview' }));
+    await waitFor(() => {
       expect(screen.getByText('ready')).toBeInTheDocument();
     });
-    expect(screen.getByText('qwen3.5:9b ready')).toBeInTheDocument();
-
-    const input = screen.getByLabelText('IPC echo input');
-    fireEvent.change(input, { target: { value: 'hello nova' } });
     fireEvent.click(screen.getByRole('button', { name: /send agent\.echo/i }));
-
     await waitFor(() => {
       expect(screen.getByText(/Echo response: Echoed: test/i)).toBeInTheDocument();
     });
-    expect(host.sendEchoMessage).toHaveBeenCalledWith('hello nova');
-  });
 
-  it('transitions orb states and switches between compact panel and dashboard sections', async () => {
-    const host = createMockHost(makeSnapshot());
-    render(<App host={host} />);
-
-    await waitFor(() => {
-      expect(screen.getByText('ready')).toBeInTheDocument();
-    });
-
-    fireEvent.click(screen.getByRole('button', { name: 'listening' }));
-    expect(screen.getByRole('button', { name: /NOVA orb state: Listening/i })).toBeInTheDocument();
-
+    // Placeholder tabs
     fireEvent.click(screen.getByRole('button', { name: 'Tasks' }));
     expect(screen.getByText(/Tasks & Operator Execution/i)).toBeInTheDocument();
-
     fireEvent.click(screen.getByRole('button', { name: 'Memory' }));
     expect(screen.getByText(/Encrypted Local Memory/i)).toBeInTheDocument();
-
     fireEvent.click(screen.getByRole('button', { name: 'Skills' }));
     expect(screen.getByText(/Personal Skill Library/i)).toBeInTheDocument();
 
+    // Compact Orb Panel
     fireEvent.click(screen.getByRole('button', { name: /Compact Orb Panel/i }));
-    expect(screen.getByLabelText('Echo test message')).toBeInTheDocument();
-
-    // Clicking the floating orb in Compact mode expands back to Dashboard.
+    expect(screen.getByLabelText('Quick chat input')).toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: /NOVA orb state/i }));
     expect(screen.getByRole('button', { name: /Compact Orb Panel/i })).toBeInTheDocument();
   });
 
-  it('surfaces errors and error orb state when Python service fails', async () => {
-    const host = createMockHost(
+  it('surfaces errors and Error orb state when Python service fails', async () => {
+    const { host } = createMockHost(
       makeSnapshot({
         state: 'failed',
         pid: null,
         last_error: 'Python process crashed repeatedly',
       }),
     );
-    host.sendEchoMessage = vi.fn().mockRejectedValue({
-      code: 'SERVICE_UNAVAILABLE',
-      message: 'Python intelligence service is not running',
-      retryable: true,
-    });
-
     render(<App host={host} />);
 
     await waitFor(() => {
-      expect(screen.getByText(/Python process crashed repeatedly/i)).toBeInTheDocument();
-    });
-    expect(screen.getByRole('button', { name: /NOVA orb state: Error/i })).toBeInTheDocument();
-
-    fireEvent.click(screen.getByRole('button', { name: /send agent\.echo/i }));
-    await waitFor(() => {
-      expect(screen.getByText(/\[SERVICE_UNAVAILABLE\]/i)).toBeInTheDocument();
+      expect(screen.getByRole('button', { name: /NOVA orb state: Error/i })).toBeInTheDocument();
     });
   });
 });

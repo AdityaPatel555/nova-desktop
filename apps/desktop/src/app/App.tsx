@@ -1,17 +1,34 @@
-import { useCallback, useEffect, useState } from 'react';
-import { LayoutDashboard, Layers, Brain, Wrench, PanelTopClose, Sparkles } from 'lucide-react';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import {
+  Brain,
+  LayoutDashboard,
+  Layers,
+  MessageSquare,
+  PanelTopClose,
+  Settings,
+  Sparkles,
+  Wrench,
+} from 'lucide-react';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
-import { NovaOrb } from '@/features/orb/NovaOrb';
-import { CompactPanel } from '@/features/orb/CompactPanel';
+import { ChatPanel } from '@/features/chat/ChatPanel';
 import { OverviewPanel } from '@/features/dashboard/OverviewPanel';
 import { PlaceholderSection } from '@/features/dashboard/PlaceholderSection';
+import { CompactPanel } from '@/features/orb/CompactPanel';
+import { NovaOrb } from '@/features/orb/NovaOrb';
+import { SettingsPanel } from '@/features/settings/SettingsPanel';
 import { formatCommandError, isTauriRuntime, novaHost, type NovaHostApi } from '@/lib/tauri';
 import type {
+  ConversationSummary,
   DashboardSection,
   EchoResult,
+  MessageRecord,
+  ModelInspectResponse,
+  ModelSettings,
+  OllamaStatus,
   OrbState,
   ServiceSnapshot,
+  SettingsPatch,
   ShellMode,
   ShortcutStatus,
 } from '@/types/nova';
@@ -21,25 +38,96 @@ export interface AppProps {
 }
 
 const NAV_ITEMS: { id: DashboardSection; label: string; icon: typeof LayoutDashboard }[] = [
+  { id: 'chat', label: 'Chat', icon: MessageSquare },
   { id: 'overview', label: 'Overview', icon: LayoutDashboard },
   { id: 'tasks', label: 'Tasks', icon: Layers },
   { id: 'memory', label: 'Memory', icon: Brain },
   { id: 'skills', label: 'Skills', icon: Wrench },
+  { id: 'settings', label: 'Settings', icon: Settings },
 ];
 
 export function App({ host = novaHost }: AppProps) {
   const [shellMode, setShellMode] = useState<ShellMode>('dashboard');
-  const [section, setSection] = useState<DashboardSection>('overview');
+  const [section, setSection] = useState<DashboardSection>('chat');
   const [snapshot, setSnapshot] = useState<ServiceSnapshot | null>(null);
   const [shortcutStatus, setShortcutStatus] = useState<ShortcutStatus | null>(null);
-  const [simulatedState, setSimulatedState] = useState<OrbState | null>(null);
+
+  // M1 Echo diagnostics state (kept on Overview)
   const [echoResult, setEchoResult] = useState<EchoResult | null>(null);
   const [echoError, setEchoError] = useState<string | null>(null);
   const [sendingEcho, setSendingEcho] = useState(false);
   const [checkingHealth, setCheckingHealth] = useState(false);
   const [restarting, setRestarting] = useState(false);
 
+  // M2 Conversational & Model Settings state
+  const [conversations, setConversations] = useState<ConversationSummary[]>([]);
+  const [activeConversation, setActiveConversation] = useState<ConversationSummary | null>(null);
+  const [messages, setMessages] = useState<MessageRecord[]>([]);
+  const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
+  const [reasoningActive, setReasoningActive] = useState(false);
+  const [thinkingEnabled, setThinkingEnabled] = useState(false);
+  const [searchQuery, setSearchQuery] = useState('');
+  const [chatError, setChatError] = useState<string | null>(null);
+  const [settings, setSettings] = useState<ModelSettings | null>(null);
+  const [ollamaStatus, setOllamaStatus] = useState<OllamaStatus | null>(null);
+  const [inspection, setInspection] = useState<ModelInspectResponse | null>(null);
+  const [savingSettings, setSavingSettings] = useState(false);
+  const [inspectingModel, setInspectingModel] = useState(false);
+  const [settingsError, setSettingsError] = useState<string | null>(null);
+
+  const activeSessionRef = useRef<string | null>(null);
+  const activeConvIdRef = useRef<string | null>(null);
+  const loadedOnceRef = useRef(false);
+
   const runningInTauri = host !== novaHost || isTauriRuntime();
+
+  const refreshConversations = useCallback(
+    async (query?: string) => {
+      try {
+        const res = await host.listConversations(100, query?.trim() ? query.trim() : undefined);
+        setConversations(res.conversations);
+        return res.conversations;
+      } catch (err) {
+        setChatError(formatCommandError(err));
+        return [];
+      }
+    },
+    [host],
+  );
+
+  const loadConversationDetail = useCallback(
+    async (convId: string) => {
+      try {
+        const detail = await host.getConversation(convId);
+        activeConvIdRef.current = detail.conversation.id;
+        setActiveConversation(detail.conversation);
+        setThinkingEnabled(detail.conversation.thinking_enabled);
+        setMessages(detail.messages);
+        setChatError(null);
+      } catch (err) {
+        setChatError(formatCommandError(err));
+      }
+    },
+    [host],
+  );
+
+  const loadInitialM2Data = useCallback(async () => {
+    try {
+      const [settingsRes, convListRes] = await Promise.all([
+        host.getModelSettings(),
+        host.listConversations(100),
+      ]);
+      setSettings(settingsRes.settings);
+      setOllamaStatus(settingsRes.ollama);
+      setThinkingEnabled(settingsRes.settings.thinking_enabled);
+      setConversations(convListRes.conversations);
+      if (convListRes.conversations.length > 0 && !activeConvIdRef.current) {
+        await loadConversationDetail(convListRes.conversations[0].id);
+      }
+    } catch (err) {
+      setChatError(formatCommandError(err));
+    }
+  }, [host, loadConversationDetail]);
 
   useEffect(() => {
     if (!runningInTauri) return;
@@ -55,19 +143,134 @@ export function App({ host = novaHost }: AppProps) {
         if (!active) return;
         setSnapshot(snap);
         setShortcutStatus(shortcut);
+        if (snap.health?.ollama) {
+          setOllamaStatus(snap.health.ollama);
+        }
+        if ((snap.state === 'ready' || snap.state === 'degraded') && !loadedOnceRef.current) {
+          loadedOnceRef.current = true;
+          void loadInitialM2Data();
+        }
       } catch (err) {
         if (active) setEchoError(formatCommandError(err));
       }
 
       const u1 = await host.onServiceStatus((snap) => {
-        if (active) setSnapshot(snap);
+        if (!active) return;
+        setSnapshot(snap);
+        if (snap.health?.ollama) {
+          setOllamaStatus(snap.health.ollama);
+        }
+        if ((snap.state === 'ready' || snap.state === 'degraded') && !loadedOnceRef.current) {
+          loadedOnceRef.current = true;
+          void loadInitialM2Data();
+        }
       });
-      const u2 = await host.onServiceEvent(() => {
-        // Snapshot already includes recent events on status updates; refresh snapshot on standalone events.
-        void host.getServiceSnapshot().then((s) => {
-          if (active) setSnapshot(s);
-        });
+
+      const u2 = await host.onServiceEvent((evt) => {
+        if (!active) return;
+
+        if (!evt.event.startsWith('conversation.')) {
+          void host.getServiceSnapshot().then((s) => {
+            if (active) setSnapshot(s);
+          });
+          return;
+        }
+
+        const payload = evt.payload;
+        const evtSessionId = typeof payload.session_id === 'string' ? payload.session_id : null;
+        if (!evtSessionId || evtSessionId !== activeSessionRef.current) {
+          return;
+        }
+
+        const msgId = typeof payload.message_id === 'string' ? payload.message_id : null;
+
+        if (evt.event === 'conversation.delta') {
+          const delta = typeof payload.delta === 'string' ? payload.delta : '';
+          const phase = payload.phase === 'reasoning' ? 'reasoning' : 'responding';
+          setReasoningActive(phase === 'reasoning' && !delta);
+          if (delta && msgId) {
+            setMessages((prev) =>
+              prev.map((m) => (m.id === msgId ? { ...m, content: m.content + delta } : m)),
+            );
+          }
+          return;
+        }
+
+        if (evt.event === 'conversation.completed') {
+          const content = typeof payload.content === 'string' ? payload.content : '';
+          const promptTokens =
+            typeof payload.prompt_tokens === 'number' ? payload.prompt_tokens : null;
+          const completionTokens =
+            typeof payload.completion_tokens === 'number' ? payload.completion_tokens : null;
+          const totalDurationMs =
+            typeof payload.total_duration_ms === 'number' ? payload.total_duration_ms : null;
+
+          activeSessionRef.current = null;
+          setActiveSessionId(null);
+          setReasoningActive(false);
+
+          if (msgId) {
+            setMessages((prev) =>
+              prev.map((m) =>
+                m.id === msgId
+                  ? {
+                      ...m,
+                      content,
+                      status: 'completed',
+                      prompt_tokens: promptTokens,
+                      completion_tokens: completionTokens,
+                      total_duration_ms: totalDurationMs,
+                    }
+                  : m,
+              ),
+            );
+          }
+          void refreshConversations(searchQuery);
+          return;
+        }
+
+        if (evt.event === 'conversation.cancelled') {
+          const partial = typeof payload.partial_content === 'string' ? payload.partial_content : '';
+          activeSessionRef.current = null;
+          setActiveSessionId(null);
+          setReasoningActive(false);
+          if (msgId) {
+            setMessages((prev) =>
+              prev.map((m) =>
+                m.id === msgId ? { ...m, content: partial, status: 'cancelled' } : m,
+              ),
+            );
+          }
+          void refreshConversations(searchQuery);
+          return;
+        }
+
+        if (evt.event === 'conversation.failed') {
+          const partial = typeof payload.partial_content === 'string' ? payload.partial_content : '';
+          const status = payload.status === 'incomplete' ? 'incomplete' : 'failed';
+          const errCode = typeof payload.error_code === 'string' ? payload.error_code : 'ERROR';
+          const errMsg =
+            typeof payload.error_message === 'string'
+              ? payload.error_message
+              : 'Generation failed.';
+
+          activeSessionRef.current = null;
+          setActiveSessionId(null);
+          setReasoningActive(false);
+          setChatError(`[${errCode}] ${errMsg}`);
+          if (msgId) {
+            setMessages((prev) =>
+              prev.map((m) =>
+                m.id === msgId
+                  ? { ...m, content: partial, status, error_message: errMsg }
+                  : m,
+              ),
+            );
+          }
+          void refreshConversations(searchQuery);
+        }
       });
+
       const u3 = await host.onShortcutTriggered(() => {
         if (active) {
           setShellMode((prev) => (prev === 'compact' ? 'dashboard' : 'compact'));
@@ -81,7 +284,141 @@ export function App({ host = novaHost }: AppProps) {
       active = false;
       for (const unlisten of unlisteners) unlisten();
     };
-  }, [host, runningInTauri]);
+  }, [host, loadInitialM2Data, refreshConversations, runningInTauri, searchQuery]);
+
+  // Search conversations when searchQuery changes
+  useEffect(() => {
+    if (!runningInTauri || !loadedOnceRef.current) return;
+    const handle = window.setTimeout(() => {
+      void refreshConversations(searchQuery);
+    }, 150);
+    return () => window.clearTimeout(handle);
+  }, [refreshConversations, runningInTauri, searchQuery]);
+
+  const handleSendMessage = useCallback(
+    async (content: string) => {
+      if (activeSessionRef.current !== null) return;
+      setChatError(null);
+      try {
+        const res = await host.submitConversationMessage({
+          conversationId: activeConvIdRef.current ?? undefined,
+          content,
+          thinkingEnabled,
+        });
+        activeConvIdRef.current = res.conversation_id;
+        activeSessionRef.current = res.session_id;
+        setActiveSessionId(res.session_id);
+        setReasoningActive(thinkingEnabled);
+        setActiveConversation(res.conversation);
+        setMessages((prev) => [...prev, res.user_message, res.assistant_message]);
+        void refreshConversations(searchQuery);
+      } catch (err) {
+        setChatError(formatCommandError(err));
+      }
+    },
+    [host, refreshConversations, searchQuery, thinkingEnabled],
+  );
+
+  const handleStopGeneration = useCallback(async () => {
+    const sid = activeSessionRef.current;
+    if (!sid) return;
+    try {
+      await host.cancelConversationGeneration({ sessionId: sid });
+    } catch (err) {
+      setChatError(formatCommandError(err));
+    }
+  }, [host]);
+
+  const handleNewConversation = useCallback(async () => {
+    if (activeSessionRef.current !== null) return;
+    setChatError(null);
+    activeConvIdRef.current = null;
+    setActiveConversation(null);
+    setMessages([]);
+    if (settings) {
+      setThinkingEnabled(settings.thinking_enabled);
+    }
+  }, [settings]);
+
+  const handleSelectConversation = useCallback(
+    async (convId: string) => {
+      if (activeSessionRef.current !== null) return;
+      await loadConversationDetail(convId);
+    },
+    [loadConversationDetail],
+  );
+
+  const handleRenameConversation = useCallback(
+    async (convId: string, title: string) => {
+      try {
+        const res = await host.renameConversation(convId, title);
+        if (activeConvIdRef.current === convId) {
+          setActiveConversation(res.conversation);
+        }
+        await refreshConversations(searchQuery);
+      } catch (err) {
+        setChatError(formatCommandError(err));
+      }
+    },
+    [host, refreshConversations, searchQuery],
+  );
+
+  const handleDeleteConversation = useCallback(
+    async (convId: string) => {
+      try {
+        await host.deleteConversation(convId);
+        const list = await refreshConversations(searchQuery);
+        if (activeConvIdRef.current === convId) {
+          activeConvIdRef.current = null;
+          setActiveConversation(null);
+          setMessages([]);
+          if (list.length > 0) {
+            await loadConversationDetail(list[0].id);
+          }
+        }
+      } catch (err) {
+        setChatError(formatCommandError(err));
+      }
+    },
+    [host, loadConversationDetail, refreshConversations, searchQuery],
+  );
+
+  const handleSaveSettings = useCallback(
+    async (patch: SettingsPatch) => {
+      setSavingSettings(true);
+      setSettingsError(null);
+      try {
+        const res = await host.updateModelSettings(patch);
+        setSettings(res.settings);
+        setThinkingEnabled(res.settings.thinking_enabled);
+        const insp = await host.inspectOllamaModel(res.settings.model);
+        setInspection(insp);
+        setOllamaStatus(insp.ollama);
+      } catch (err) {
+        setSettingsError(formatCommandError(err));
+      } finally {
+        setSavingSettings(false);
+      }
+    },
+    [host],
+  );
+
+  const handleTestConnectivity = useCallback(
+    async (model?: string) => {
+      setInspectingModel(true);
+      setSettingsError(null);
+      try {
+        const res = await host.inspectOllamaModel(model);
+        setInspection(res);
+        setOllamaStatus(res.ollama);
+      } catch (err) {
+        setSettingsError(formatCommandError(err));
+      } finally {
+        setInspectingModel(false);
+      }
+    },
+    [host],
+  );
 
   const handleSendEcho = useCallback(
     async (message: string) => {
@@ -105,7 +442,8 @@ export function App({ host = novaHost }: AppProps) {
     setCheckingHealth(true);
     setEchoError(null);
     try {
-      await host.checkServiceHealth();
+      const health = await host.checkServiceHealth();
+      setOllamaStatus(health.ollama);
       const snap = await host.getServiceSnapshot();
       setSnapshot(snap);
     } catch (err) {
@@ -121,6 +459,9 @@ export function App({ host = novaHost }: AppProps) {
     try {
       const snap = await host.restartIntelligenceService();
       setSnapshot(snap);
+      if (snap.health?.ollama) {
+        setOllamaStatus(snap.health.ollama);
+      }
     } catch (err) {
       setEchoError(formatCommandError(err));
     } finally {
@@ -137,26 +478,34 @@ export function App({ host = novaHost }: AppProps) {
     }
   }, [host, runningInTauri]);
 
+  // Real M2 Orb State transitions driven by actual application events (no simulated voice).
   const effectiveOrbState: OrbState =
-    simulatedState ??
-    (sendingEcho || checkingHealth || restarting
-      ? 'working'
-      : echoError || snapshot?.state === 'failed' || snapshot?.state === 'stopped'
+    activeSessionId !== null
+      ? 'thinking'
+      : chatError ||
+          echoError ||
+          snapshot?.state === 'failed' ||
+          snapshot?.state === 'stopped'
         ? 'error'
-        : 'idle');
+        : 'idle';
+
+  const latestAssistant =
+    [...messages].reverse().find((m) => m.role === 'assistant') ?? null;
+  const activeModel = activeConversation?.model ?? settings?.model ?? 'qwen3.5:9b';
 
   if (shellMode === 'compact') {
     return (
       <main className="flex min-h-screen items-center justify-center bg-zinc-950 p-6">
         <CompactPanel
           orbState={effectiveOrbState}
-          simulatedState={simulatedState}
-          onSimulateState={setSimulatedState}
           snapshot={snapshot}
-          echoResult={echoResult}
-          echoError={echoError}
-          sending={sendingEcho}
-          onSendEcho={handleSendEcho}
+          activeModel={activeModel}
+          latestAssistantMessage={latestAssistant}
+          chatError={chatError}
+          isStreaming={activeSessionId !== null}
+          reasoningActive={reasoningActive}
+          onSendMessage={handleSendMessage}
+          onStopGeneration={handleStopGeneration}
           onExpandDashboard={() => setShellMode('dashboard')}
           onHideWindow={handleHideWindow}
         />
@@ -172,17 +521,15 @@ export function App({ host = novaHost }: AppProps) {
             <NovaOrb
               state={effectiveOrbState}
               size="sm"
-              simulated={simulatedState !== null}
               onClick={() => setShellMode('compact')}
             />
             <div>
               <div className="flex items-center gap-1.5 text-sm font-semibold tracking-wider text-zinc-100">
                 NOVA
-                <Badge tone="info">M1</Badge>
+                <Badge tone="info">M2</Badge>
               </div>
               <div className="text-[11px] capitalize text-zinc-400">
                 Orb: {effectiveOrbState}
-                {simulatedState ? ' (sim)' : ''}
               </div>
             </div>
           </div>
@@ -196,10 +543,10 @@ export function App({ host = novaHost }: AppProps) {
                   key={item.id}
                   type="button"
                   onClick={() => setSection(item.id)}
-                  className={`flex w-full items-center gap-2.5 rounded-lg px-3 py-2 text-sm font-medium transition-colors ${
+                  className={`flex w-full items-center gap-2.5 rounded-lg border px-3 py-2 text-sm font-medium transition-colors ${
                     active
-                      ? 'bg-cyan-500/15 text-cyan-200 border border-cyan-500/30'
-                      : 'text-zinc-400 hover:bg-zinc-900 hover:text-zinc-200 border border-transparent'
+                      ? 'border-cyan-500/30 bg-cyan-500/15 text-cyan-200'
+                      : 'border-transparent text-zinc-400 hover:bg-zinc-900 hover:text-zinc-200'
                   }`}
                 >
                   <Icon className="h-4 w-4" />
@@ -211,36 +558,13 @@ export function App({ host = novaHost }: AppProps) {
         </div>
 
         <div className="space-y-3 border-t border-zinc-800/80 pt-3">
-          <div>
-            <div className="mb-1.5 flex items-center justify-between text-[11px] text-zinc-400">
-              <span>Simulate Orb State</span>
-              {simulatedState && (
-                <button
-                  type="button"
-                  onClick={() => setSimulatedState(null)}
-                  className="text-cyan-400 hover:underline"
-                >
-                  Live
-                </button>
-              )}
-            </div>
-            <div className="grid grid-cols-3 gap-1">
-              {(['idle', 'listening', 'thinking', 'working', 'speaking', 'error'] as OrbState[]).map(
-                (st) => (
-                  <button
-                    key={st}
-                    type="button"
-                    onClick={() => setSimulatedState(simulatedState === st ? null : st)}
-                    className={`rounded border px-1.5 py-1 text-[11px] capitalize ${
-                      effectiveOrbState === st
-                        ? 'border-cyan-500/50 bg-cyan-500/15 text-cyan-200'
-                        : 'border-zinc-800 bg-zinc-900 text-zinc-400 hover:text-zinc-200'
-                    }`}
-                  >
-                    {st}
-                  </button>
-                ),
-              )}
+          <div className="rounded-lg border border-zinc-800/80 bg-zinc-900/50 p-2.5 text-[11px]">
+            <div className="font-medium text-zinc-300">Live Orb Mapping</div>
+            <div className="mt-1 space-y-0.5 text-zinc-400">
+              <div>Active: Idle · Thinking · Error</div>
+              <div className="text-zinc-500">
+                Future M3/M4: Listening · Working · Speaking
+              </div>
             </div>
           </div>
           <Button
@@ -255,12 +579,12 @@ export function App({ host = novaHost }: AppProps) {
         </div>
       </aside>
 
-      <main className="flex-1 p-6">
-        <header className="mb-5 flex items-center justify-between border-b border-zinc-800/80 pb-4">
+      <main className="flex min-w-0 flex-1 flex-col p-6">
+        <header className="mb-4 flex items-center justify-between border-b border-zinc-800/80 pb-4">
           <div>
             <h1 className="text-lg font-semibold capitalize text-zinc-100">{section}</h1>
             <p className="text-xs text-zinc-400">
-              Local-first desktop operator foundation · Supervised Rust ↔ Python IPC
+              Local-first AI desktop operator · Supervised Rust ↔ Python ↔ Ollama
             </p>
           </div>
           <div className="flex items-center gap-2">
@@ -275,6 +599,29 @@ export function App({ host = novaHost }: AppProps) {
             )}
           </div>
         </header>
+
+        {section === 'chat' && (
+          <ChatPanel
+            conversations={conversations}
+            activeConversation={activeConversation}
+            messages={messages}
+            activeSessionId={activeSessionId}
+            reasoningActive={reasoningActive}
+            thinkingEnabled={thinkingEnabled}
+            settings={settings}
+            ollama={ollamaStatus}
+            chatError={chatError}
+            searchQuery={searchQuery}
+            onSearchChange={setSearchQuery}
+            onToggleThinking={() => setThinkingEnabled((v) => !v)}
+            onNewConversation={handleNewConversation}
+            onSelectConversation={handleSelectConversation}
+            onRenameConversation={handleRenameConversation}
+            onDeleteConversation={handleDeleteConversation}
+            onSendMessage={handleSendMessage}
+            onStopGeneration={handleStopGeneration}
+          />
+        )}
 
         {section === 'overview' && (
           <OverviewPanel
@@ -295,7 +642,7 @@ export function App({ host = novaHost }: AppProps) {
           <PlaceholderSection
             title="Tasks & Operator Execution"
             milestone="M3"
-            description="Bounded task state machine, permission approval cards, cancellation, and action receipts will be implemented in M3 after M2 model conversation integration."
+            description="Bounded task state machine, permission approval cards, cancellation, and action receipts will be implemented in M3."
           />
         )}
 
@@ -303,7 +650,7 @@ export function App({ host = novaHost }: AppProps) {
           <PlaceholderSection
             title="Encrypted Local Memory"
             milestone="M5"
-            description="Inspectable, editable SQLCipher + DPAPI persistent memory and Context Capsules will be implemented in M5."
+            description="Inspectable, editable long-term memory and Context Capsules will be implemented in M5 (conversation persistence is active now in M2)."
           />
         )}
 
@@ -312,6 +659,19 @@ export function App({ host = novaHost }: AppProps) {
             title="Personal Skill Library"
             milestone="M6"
             description="Versioned, user-reviewed reusable workflows and Digital Workspace Twin integration will be implemented in M6."
+          />
+        )}
+
+        {section === 'settings' && (
+          <SettingsPanel
+            settings={settings}
+            ollama={ollamaStatus}
+            inspection={inspection}
+            saving={savingSettings}
+            inspecting={inspectingModel}
+            error={settingsError}
+            onSave={handleSaveSettings}
+            onTestConnectivity={handleTestConnectivity}
           />
         )}
       </main>
