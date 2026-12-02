@@ -82,15 +82,29 @@ class ToolDefinition:
         )
 
     def to_ollama_schema(self) -> dict[str, Any]:
-        schema = dict(self.input_model.model_json_schema())
-        schema.pop("$defs", None)
-        schema.pop("title", None)
+        raw_schema = dict(self.input_model.model_json_schema())
+        raw_props = raw_schema.get("properties") or {}
+        compact_props: dict[str, Any] = {}
+        for pname, pmeta in raw_props.items():
+            cleaned: dict[str, Any] = {}
+            for k in ("type", "description", "enum", "default", "anyOf"):
+                if k in pmeta:
+                    cleaned[k] = pmeta[k]
+            if not cleaned:
+                cleaned["type"] = "string"
+            compact_props[pname] = cleaned
+        params: dict[str, Any] = {
+            "type": "object",
+            "properties": compact_props,
+        }
+        if raw_schema.get("required"):
+            params["required"] = list(raw_schema["required"])
         return {
             "type": "function",
             "function": {
                 "name": self.wire_name,
                 "description": self.description,
-                "parameters": schema,
+                "parameters": params,
             },
         }
 

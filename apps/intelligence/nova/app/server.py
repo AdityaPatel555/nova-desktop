@@ -19,6 +19,7 @@ from nova.ipc.protocol import MAX_MESSAGE_BYTES, ErrorCode, ErrorDetail, ErrorEn
 from nova.models.ollama import OllamaProvider
 from nova.models.provider import ModelProvider
 from nova.observability.logging import configure_logging
+from nova.storage.agent_ledger import AgentLedgerRepository
 from nova.storage.database import DatabaseUnavailableError, EncryptedDatabase
 from nova.storage.keyring_dpapi import EncryptionKeyError
 from nova.storage.repository import NovaRepository
@@ -48,13 +49,18 @@ class StdioIpcServer:
 
         self._db = db or EncryptedDatabase(db_path=db_path, key_hex_override=key_hex_override)
         self._repo: NovaRepository | None = None
+        self._ledger: AgentLedgerRepository | None = None
         db_error: tuple[str, str] | None = None
         try:
             self._db.open()
             self._repo = NovaRepository(self._db)
+            self._ledger = AgentLedgerRepository(self._db)
             recovered = self._repo.mark_interrupted_streams()
+            recovered_tasks = self._ledger.mark_interrupted_tasks()
             if recovered:
                 logger.info("Marked %d interrupted stream message(s) as incomplete", recovered)
+            if recovered_tasks:
+                logger.info("Marked %d interrupted agent task(s) as failed", recovered_tasks)
         except EncryptionKeyError as exc:
             logger.error("Encrypted database key error: %s", exc)
             db_error = (ErrorCode.ENCRYPTION_KEY_ERROR, str(exc))
@@ -65,8 +71,10 @@ class StdioIpcServer:
         self.dispatcher = IpcDispatcher(
             emit_event=self._write_model,
             repo=self._repo,
+            ledger=self._ledger,
             provider=provider or OllamaProvider(),
             db_error=db_error,
+            use_host_broker=True,
         )
 
     def _write_model(self, model: BaseModel) -> None:

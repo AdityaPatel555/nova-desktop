@@ -22,8 +22,8 @@ class FileReadInput(BaseModel):
     model_config = ConfigDict(extra="forbid")
     path: str = Field(min_length=1, max_length=512)
     start_line: int = Field(default=1, ge=1, le=50_000)
-    end_line: int = Field(default=250, ge=1, le=50_000)
-    max_bytes: int = Field(default=24_576, ge=256, le=65_536)
+    end_line: int = Field(default=140, ge=1, le=50_000)
+    max_bytes: int = Field(default=6_144, ge=256, le=32_768)
 
 
 class FileReadOutput(BaseModel):

@@ -179,19 +179,25 @@ class OllamaProvider:
         env_timeout = os.getenv("NOVA_OLLAMA_CHAT_TIMEOUT_SEC")
         timeout_sec = float(env_timeout) if env_timeout else request.timeout_sec
 
+        options: dict[str, Any] = {
+            "num_ctx": request.context_length,
+            "temperature": request.temperature,
+        }
+        if request.max_tokens is not None:
+            options["num_predict"] = request.max_tokens
+
         payload: dict[str, Any] = {
             "model": request.model,
             "stream": True,
             "think": request.thinking_enabled,
             "keep_alive": request.keep_alive,
-            "options": {
-                "num_ctx": request.context_length,
-                "temperature": request.temperature,
-            },
+            "options": options,
             "messages": [msg.to_ollama_dict() for msg in request.messages],
         }
         if request.tools:
             payload["tools"] = request.tools
+        if request.format_schema is not None:
+            payload["format"] = request.format_schema
 
         encoded_payload = json.dumps(payload).encode("utf-8")
         conn, path = self._connection_factory(request.host, timeout_sec)

@@ -13,10 +13,17 @@ from typing import Any, Callable
 from pydantic import ValidationError
 
 from nova import __version__
+from nova.agent.engine import AgentBusyError, AgentEngine, EmergencyStopError
 from nova.chat.service import ChatService, ConversationBusyError
 from nova.ipc.parser import IpcProtocolError
 from nova.ipc.protocol import (
     PROTOCOL_VERSION,
+    AgentAuthorizeParams,
+    AgentCancelParams,
+    AgentEmergencyStopParams,
+    AgentGetParams,
+    AgentListParams,
+    AgentSubmitParams,
     ConversationCancelParams,
     ConversationCreateParams,
     ConversationDeleteParams,
@@ -40,9 +47,11 @@ from nova.ipc.protocol import (
     SettingsUpdateParams,
     ShutdownParams,
     ShutdownResult,
+    WorkspaceSyncRootsParams,
 )
 from nova.models.ollama import OllamaProvider, check_ollama_availability
 from nova.models.provider import ModelProvider
+from nova.storage.agent_ledger import AgentLedgerRepository, TaskNotFoundError
 from nova.storage.database import DatabaseUnavailableError
 from nova.storage.keyring_dpapi import EncryptionKeyError
 from nova.storage.repository import ConversationNotFoundError, NovaRepository
@@ -67,6 +76,15 @@ SUPPORTED_METHODS = [
     "settings.get",
     "settings.update",
     "models.inspect",
+    "agent.submit",
+    "agent.cancel",
+    "agent.get",
+    "agent.list",
+    "agent.authorize",
+    "agent.emergency_stop",
+    "tools.list",
+    "workspace.sync_roots",
+    "workspace.get_roots",
 ]
 
 METHOD_ALIASES = {
@@ -84,13 +102,16 @@ class IpcDispatcher:
         emit_event: EventEmitter | None = None,
         ollama_checker: OllamaChecker | None = None,
         repo: NovaRepository | None = None,
+        ledger: AgentLedgerRepository | None = None,
         provider: ModelProvider | None = None,
         db_error: tuple[str, str] | None = None,
         start_monotonic: float | None = None,
+        use_host_broker: bool = False,
     ) -> None:
         self._emit_event = emit_event
         self._ollama_checker = ollama_checker
         self._repo = repo
+        self._ledger = ledger or (AgentLedgerRepository(repo._db) if repo is not None else None)  # type: ignore[attr-defined]
         self._provider: ModelProvider = provider or OllamaProvider()
         self._db_error = db_error
         self._start_monotonic = start_monotonic if start_monotonic is not None else time.monotonic()
@@ -104,6 +125,17 @@ class IpcDispatcher:
                 emit_event=self._emit_chat_event,
             )
             if self._repo is not None
+            else None
+        )
+        self._agent_engine: AgentEngine | None = (
+            AgentEngine(
+                repo=self._repo,
+                ledger=self._ledger,
+                provider=self._provider,
+                emit_event=self._emit_chat_event,
+                use_host_broker=use_host_broker,
+            )
+            if self._repo is not None and self._ledger is not None
             else None
         )
 
@@ -144,6 +176,8 @@ class IpcDispatcher:
     def shutdown_services(self) -> None:
         if self._chat_service is not None:
             self._chat_service.cancel_all_and_wait()
+        if self._agent_engine is not None:
+            self._agent_engine.cancel_all_and_wait()
 
     def dispatch(self, request: RequestEnvelope) -> ResponseEnvelope | ErrorEnvelope:
         """Dispatch a validated RequestEnvelope and return ResponseEnvelope or ErrorEnvelope."""
@@ -174,6 +208,15 @@ class IpcDispatcher:
             "settings.get": self._handle_settings_get,
             "settings.update": self._handle_settings_update,
             "models.inspect": self._handle_models_inspect,
+            "agent.submit": self._handle_agent_submit,
+            "agent.cancel": self._handle_agent_cancel,
+            "agent.get": self._handle_agent_get,
+            "agent.list": self._handle_agent_list,
+            "agent.authorize": self._handle_agent_authorize,
+            "agent.emergency_stop": self._handle_agent_emergency_stop,
+            "tools.list": self._handle_tools_list,
+            "workspace.sync_roots": self._handle_workspace_sync_roots,
+            "workspace.get_roots": self._handle_workspace_get_roots,
         }
 
         handler = handlers.get(canonical_method)
@@ -216,6 +259,33 @@ class IpcDispatcher:
                     code=ErrorCode.CONVERSATION_BUSY,
                     message=str(exc),
                     retryable=True,
+                ),
+            )
+        except TaskNotFoundError as exc:
+            return ErrorEnvelope(
+                id=request.id,
+                error=ErrorDetail(
+                    code=ErrorCode.TASK_NOT_FOUND,
+                    message=str(exc),
+                    retryable=False,
+                ),
+            )
+        except AgentBusyError as exc:
+            return ErrorEnvelope(
+                id=request.id,
+                error=ErrorDetail(
+                    code=ErrorCode.TASK_BUSY,
+                    message=str(exc),
+                    retryable=True,
+                ),
+            )
+        except EmergencyStopError as exc:
+            return ErrorEnvelope(
+                id=request.id,
+                error=ErrorDetail(
+                    code=ErrorCode.EMERGENCY_STOP_ACTIVE,
+                    message=str(exc),
+                    retryable=False,
                 ),
             )
         except EncryptionKeyError as exc:
@@ -272,6 +342,16 @@ class IpcDispatcher:
         assert self._chat_service is not None
         return self._chat_service
 
+    def _require_ledger(self) -> AgentLedgerRepository:
+        self._require_repo()
+        assert self._ledger is not None
+        return self._ledger
+
+    def _require_agent_engine(self) -> AgentEngine:
+        self._require_repo()
+        assert self._agent_engine is not None
+        return self._agent_engine
+
     def _check_ollama(self) -> OllamaStatus:
         if self._ollama_checker is not None:
             return self._ollama_checker()
@@ -304,6 +384,7 @@ class IpcDispatcher:
                 "ollama-health-check",
                 "ollama-streaming-chat",
                 "sqlcipher-dpapi-storage",
+                "agent-autonomous-execution",
             ],
             methods=list(SUPPORTED_METHODS),
         )
@@ -440,3 +521,71 @@ class IpcDispatcher:
             "ollama": ollama.model_dump(),
             "model_info": info.model_dump() if info else None,
         }
+
+    def _handle_agent_submit(self, request: RequestEnvelope) -> dict[str, Any]:
+        params = AgentSubmitParams.model_validate(request.params)
+        engine = self._require_agent_engine()
+        task = engine.submit_task(
+            objective=params.objective,
+            conversation_id=params.conversation_id,
+            thinking_enabled=params.thinking_enabled,
+            budget=params.budget,
+            approved_roots=params.approved_roots,
+            correlation_id=request.id,
+        )
+        return {"accepted": True, "task": task.model_dump()}
+
+    def _handle_agent_cancel(self, request: RequestEnvelope) -> dict[str, Any]:
+        params = AgentCancelParams.model_validate(request.params)
+        engine = self._require_agent_engine()
+        cancelled = engine.cancel_task(params.task_id, reason=params.reason)
+        return {"cancelled": cancelled, "task_id": params.task_id}
+
+    def _handle_agent_get(self, request: RequestEnvelope) -> dict[str, Any]:
+        params = AgentGetParams.model_validate(request.params)
+        ledger = self._require_ledger()
+        return ledger.get_task_detail(params.task_id)
+
+    def _handle_agent_list(self, request: RequestEnvelope) -> dict[str, Any]:
+        params = AgentListParams.model_validate(request.params)
+        ledger = self._require_ledger()
+        tasks = ledger.list_tasks(limit=params.limit)
+        return {
+            "tasks": [t.model_dump() for t in tasks],
+            "emergency_stop_active": self._agent_engine.emergency_stop_active if self._agent_engine else False,
+        }
+
+    def _handle_agent_authorize(self, request: RequestEnvelope) -> dict[str, Any]:
+        params = AgentAuthorizeParams.model_validate(request.params)
+        engine = self._require_agent_engine()
+        resolved = engine.resolve_authorization(
+            task_id=params.task_id,
+            invocation_id=params.invocation_id,
+            decision=params.decision,
+            reason=params.reason,
+            decided_by=params.decided_by,
+        )
+        return {"resolved": resolved, "invocation_id": params.invocation_id}
+
+    def _handle_agent_emergency_stop(self, request: RequestEnvelope) -> dict[str, Any]:
+        params = AgentEmergencyStopParams.model_validate(request.params)
+        engine = self._require_agent_engine()
+        cancelled_tasks = engine.set_emergency_stop(params.active, reason=params.reason)
+        return {
+            "active": engine.emergency_stop_active,
+            "cancelled_tasks": cancelled_tasks,
+        }
+
+    def _handle_tools_list(self, _request: RequestEnvelope) -> dict[str, Any]:
+        engine = self._require_agent_engine()
+        return {"tools": [t.model_dump() for t in engine.registry.list_metadata()]}
+
+    def _handle_workspace_sync_roots(self, request: RequestEnvelope) -> dict[str, Any]:
+        params = WorkspaceSyncRootsParams.model_validate(request.params)
+        engine = self._require_agent_engine()
+        synced = engine.sync_approved_roots(params.roots)
+        return {"roots": synced}
+
+    def _handle_workspace_get_roots(self, _request: RequestEnvelope) -> dict[str, Any]:
+        engine = self._require_agent_engine()
+        return {"roots": engine.get_approved_roots()}
