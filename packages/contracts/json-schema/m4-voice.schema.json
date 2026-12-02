@@ -1,0 +1,100 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://nova.local/schemas/ipc-m4-voice-v1.1.json",
+  "title": "NOVA IPC M4 Voice Interaction & Local Speech Contracts",
+  "type": "object",
+  "$defs": {
+    "VoiceState": {
+      "type": "string",
+      "enum": [
+        "idle",
+        "wake_listening",
+        "recording",
+        "transcribing",
+        "thinking",
+        "speaking",
+        "interrupted",
+        "cancelled",
+        "error"
+      ]
+    },
+    "MicrophoneStatus": {
+      "type": "string",
+      "enum": [
+        "off",
+        "wake_listening",
+        "recording",
+        "processing",
+        "speaking",
+        "error"
+      ]
+    },
+    "AudioDeviceInfo": {
+      "type": "object",
+      "required": ["id", "name", "kind", "host_api", "max_channels", "default_sample_rate", "is_default"],
+      "properties": {
+        "id": { "type": "string" },
+        "name": { "type": "string" },
+        "kind": { "type": "string", "enum": ["input", "output"] },
+        "host_api": { "type": "string" },
+        "max_channels": { "type": "integer", "minimum": 1 },
+        "default_sample_rate": { "type": "number", "minimum": 8000 },
+        "is_default": { "type": "boolean" }
+      }
+    },
+    "VoicePreferences": {
+      "type": "object",
+      "required": [
+        "voice_enabled",
+        "microphone_enabled",
+        "stt_model",
+        "stt_language",
+        "tts_voice",
+        "tts_speed",
+        "auto_speak_responses",
+        "wake_word_enabled",
+        "vad_silence_ms",
+        "max_record_sec"
+      ],
+      "properties": {
+        "voice_enabled": { "type": "boolean" },
+        "microphone_enabled": { "type": "boolean" },
+        "input_device_id": { "type": ["string", "null"] },
+        "input_device_name": { "type": ["string", "null"] },
+        "output_device_id": { "type": ["string", "null"] },
+        "output_device_name": { "type": ["string", "null"] },
+        "stt_model": { "type": "string", "enum": ["tiny.en", "base.en", "small.en", "base", "small"] },
+        "stt_language": { "type": "string" },
+        "tts_voice": { "type": "string" },
+        "tts_speed": { "type": "number", "minimum": 0.5, "maximum": 2.0 },
+        "auto_speak_responses": { "type": "boolean" },
+        "wake_word_enabled": { "type": "boolean" },
+        "wake_word_model_path": { "type": ["string", "null"] },
+        "vad_silence_ms": { "type": "integer", "minimum": 300, "maximum": 4000 },
+        "max_record_sec": { "type": "integer", "minimum": 3, "maximum": 30 }
+      }
+    },
+    "VoiceRecordingStartParams": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "mode": { "type": "string", "enum": ["push_to_talk", "utterance"], "default": "push_to_talk" },
+        "route": { "type": "string", "enum": ["chat", "agent", "transcribe_only"], "default": "agent" },
+        "auto_submit": { "type": "boolean", "default": true },
+        "conversation_id": { "type": ["string", "null"] },
+        "thinking_enabled": { "type": ["boolean", "null"] }
+      }
+    },
+    "VoiceSpeechSpeakParams": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["text"],
+      "properties": {
+        "text": { "type": "string", "minLength": 1, "maxLength": 16384 },
+        "voice": { "type": ["string", "null"] },
+        "speed": { "type": ["number", "null"], "minimum": 0.5, "maximum": 2.0 },
+        "interrupt_existing": { "type": "boolean", "default": true }
+      }
+    }
+  }
+}

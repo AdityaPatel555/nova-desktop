@@ -67,6 +67,20 @@
 - `workspace.sync_roots`: Host-authoritative synchronization of approved workspace root paths (`roots: string[]`). Never callable directly by models.
 - `workspace.get_roots`: Return currently active canonical approved workspace roots.
 
+### Local Voice Interaction & Speech (M4)
+- `voice.devices.list`: Enumerate available Windows input and output audio devices (`inputs`, `outputs`).
+- `voice.input.configure`: Persist voice/microphone opt-in, input device selection, STT model (`tiny.en`/`base.en`/`small.en`/`base`/`small`), language, VAD silence duration, and recording ceiling.
+- `voice.output.configure`: Persist output audio device, Kokoro TTS voice, speaking speed (`0.5–2.0`), and auto-speak preference.
+- `voice.recording.start`: Start single-owner bounded microphone capture (`push_to_talk` / `utterance`) when enabled by user.
+- `voice.recording.stop`: Stop active capture and run local faster-whisper transcription (optionally submitting transcript into M2 chat / M3 agent).
+- `voice.recording.cancel`: Abort capture and wipe temporary audio buffer immediately.
+- `voice.transcription.cancel`: Cancel active local STT transcription.
+- `voice.speech.speak`: Synthesize and play user-facing response text locally via Kokoro ONNX chunked playback (never thinking traces or raw tool JSON).
+- `voice.speech.stop`: Immediately stop active speaker playback, cancel pending TTS chunks, and clear queued audio.
+- `voice.wake_word.configure`: Configure local wake-word listening (requires explicit microphone opt-in and verified local custom model).
+- `voice.status.get`: Return current voice state machine state, microphone indicator status, preferences, license inventory, and wake-word availability.
+- `voice.audio.test`: Run bounded local microphone RMS check or speaker test chime without persisting audio.
+
 ## 4. M1 + M2 + M3 Events
 
 - M1 events: `service.ready`, `service.health_changed`, `service.shutting_down`, `agent.event`.
@@ -87,3 +101,10 @@
   - `task.failed`: Task terminated due to error, budget, or verification failure (`error_code`, `error_message`).
   - `task.cancelled`: Task cancelled by user, approval rejection, or emergency stop.
   - `agent.emergency_stopped`: Emergency stop state changed (`active`, `cancelled_tasks`).
+- M4 voice execution events (JSON Schema in `json-schema/m4-voice.schema.json`, zero raw audio bytes over NDJSON):
+  - `voice.state.changed`: Voice state machine & microphone indicator transition (`state`, `previous_state`, `microphone_status`, `epoch`, `reason`).
+  - `voice.devices.updated`: Updated audio input/output device list.
+  - `voice.recording.started` / `voice.recording.stopped`: Capture session start/end (`recording_id`, `duration_ms`, `sample_count`).
+  - `voice.transcription.partial` / `voice.transcription.completed` / `voice.transcription.failed`: Local faster-whisper transcription progress and final result.
+  - `voice.speech.started` / `voice.speech.chunk` / `voice.speech.completed` / `voice.speech.cancelled`: Kokoro ONNX speech generation and playback lifecycle.
+  - `voice.error`: Structured recoverable voice hardware or engine error (`error_code`, `message`, `recoverable`).

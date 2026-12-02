@@ -45,6 +45,13 @@ class ErrorCode:
     EMERGENCY_STOP_ACTIVE = "EMERGENCY_STOP_ACTIVE"
     BUDGET_EXCEEDED = "BUDGET_EXCEEDED"
     APPROVAL_REJECTED = "APPROVAL_REJECTED"
+    VOICE_UNAVAILABLE = "VOICE_UNAVAILABLE"
+    MICROPHONE_DISABLED = "MICROPHONE_DISABLED"
+    AUDIO_DEVICE_ERROR = "AUDIO_DEVICE_ERROR"
+    RECORDING_ACTIVE = "RECORDING_ACTIVE"
+    STT_FAILED = "STT_FAILED"
+    TTS_FAILED = "TTS_FAILED"
+    WAKE_WORD_UNAVAILABLE = "WAKE_WORD_UNAVAILABLE"
 
 
 class StrictModel(BaseModel):
@@ -445,3 +452,126 @@ class AgentEmergencyStopParams(StrictModel):
 
 class WorkspaceSyncRootsParams(StrictModel):
     roots: list[str] = Field(default_factory=list, max_length=64)
+
+
+# --- M4 Voice Interaction & Local Speech Contracts ---
+
+VoiceStateType = Literal[
+    "idle",
+    "wake_listening",
+    "recording",
+    "transcribing",
+    "thinking",
+    "speaking",
+    "interrupted",
+    "cancelled",
+    "error",
+]
+
+MicrophoneStatusType = Literal[
+    "off",
+    "wake_listening",
+    "recording",
+    "processing",
+    "speaking",
+    "error",
+]
+
+
+class AudioDeviceInfo(BaseModel):
+    id: str
+    name: str
+    kind: Literal["input", "output"]
+    host_api: str
+    max_channels: int
+    default_sample_rate: float
+    is_default: bool = False
+
+
+class VoicePreferences(BaseModel):
+    voice_enabled: bool = True
+    microphone_enabled: bool = False
+    input_device_id: str | None = None
+    input_device_name: str | None = None
+    output_device_id: str | None = None
+    output_device_name: str | None = None
+    stt_model: Literal["tiny.en", "base.en", "small.en", "base", "small"] = "small.en"
+    stt_language: str = Field(default="en", min_length=2, max_length=16)
+    tts_voice: str = Field(default="af_heart", min_length=1, max_length=64)
+    tts_speed: float = Field(default=1.0, ge=0.5, le=2.0)
+    auto_speak_responses: bool = True
+    wake_word_enabled: bool = False
+    wake_word_model_path: str | None = Field(default=None, max_length=512)
+    vad_silence_ms: int = Field(default=900, ge=300, le=4000)
+    max_record_sec: int = Field(default=25, ge=3, le=30)
+
+
+class VoiceInputConfigureParams(StrictModel):
+    voice_enabled: bool | None = None
+    microphone_enabled: bool | None = None
+    input_device_id: str | None = Field(default=None, max_length=128)
+    input_device_name: str | None = Field(default=None, max_length=256)
+    stt_model: Literal["tiny.en", "base.en", "small.en", "base", "small"] | None = None
+    stt_language: str | None = Field(default=None, min_length=2, max_length=16)
+    vad_silence_ms: int | None = Field(default=None, ge=300, le=4000)
+    max_record_sec: int | None = Field(default=None, ge=3, le=30)
+
+
+class VoiceOutputConfigureParams(StrictModel):
+    output_device_id: str | None = Field(default=None, max_length=128)
+    output_device_name: str | None = Field(default=None, max_length=256)
+    tts_voice: str | None = Field(default=None, min_length=1, max_length=64)
+    tts_speed: float | None = Field(default=None, ge=0.5, le=2.0)
+    auto_speak_responses: bool | None = None
+
+
+class VoiceRecordingStartParams(StrictModel):
+    mode: Literal["push_to_talk", "utterance"] = "push_to_talk"
+    route: Literal["chat", "agent", "transcribe_only"] = "agent"
+    auto_submit: bool = True
+    conversation_id: str | None = Field(default=None, min_length=1, max_length=128)
+    thinking_enabled: bool | None = None
+
+
+class VoiceRecordingStopParams(StrictModel):
+    recording_id: str | None = Field(default=None, min_length=1, max_length=128)
+
+
+class VoiceRecordingCancelParams(StrictModel):
+    recording_id: str | None = Field(default=None, min_length=1, max_length=128)
+    reason: str = Field(default="user_cancelled", max_length=256)
+
+
+class VoiceTranscriptionCancelParams(StrictModel):
+    recording_id: str | None = Field(default=None, min_length=1, max_length=128)
+    reason: str = Field(default="user_cancelled", max_length=256)
+
+
+class VoiceSpeechSpeakParams(StrictModel):
+    text: str = Field(min_length=1, max_length=16_384)
+    voice: str | None = Field(default=None, min_length=1, max_length=64)
+    speed: float | None = Field(default=None, ge=0.5, le=2.0)
+    interrupt_existing: bool = True
+
+    @field_validator("text")
+    @classmethod
+    def validate_speech_text_non_blank(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("Speech text cannot be blank.")
+        return value
+
+
+class VoiceSpeechStopParams(StrictModel):
+    speech_id: str | None = Field(default=None, min_length=1, max_length=128)
+    reason: str = Field(default="user_stopped", max_length=256)
+
+
+class VoiceWakeWordConfigureParams(StrictModel):
+    enabled: bool
+    model_path: str | None = Field(default=None, max_length=512)
+
+
+class VoiceAudioTestParams(StrictModel):
+    action: Literal["mic_level", "speaker_test"] = "speaker_test"
+    text: str = Field(default="NOVA local voice engine check.", min_length=1, max_length=256)
+    duration_ms: int = Field(default=600, ge=200, le=2000)

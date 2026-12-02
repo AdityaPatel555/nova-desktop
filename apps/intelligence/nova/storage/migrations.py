@@ -220,6 +220,33 @@ MIGRATIONS: list[tuple[int, str, list[str]]] = [
             """,
         ],
     ),
+    (
+        3,
+        "003_m4_voice_preferences",
+        [
+            """
+            CREATE TABLE IF NOT EXISTS voice_preferences (
+                id INTEGER PRIMARY KEY CHECK(id = 1),
+                voice_enabled INTEGER NOT NULL DEFAULT 1,
+                microphone_enabled INTEGER NOT NULL DEFAULT 0,
+                input_device_id TEXT,
+                input_device_name TEXT,
+                output_device_id TEXT,
+                output_device_name TEXT,
+                stt_model TEXT NOT NULL DEFAULT 'small.en',
+                stt_language TEXT NOT NULL DEFAULT 'en',
+                tts_voice TEXT NOT NULL DEFAULT 'af_heart',
+                tts_speed REAL NOT NULL DEFAULT 1.0,
+                auto_speak_responses INTEGER NOT NULL DEFAULT 1,
+                wake_word_enabled INTEGER NOT NULL DEFAULT 0,
+                wake_word_model_path TEXT,
+                vad_silence_ms INTEGER NOT NULL DEFAULT 900,
+                max_record_sec INTEGER NOT NULL DEFAULT 25,
+                updated_at TEXT NOT NULL
+            );
+            """,
+        ],
+    ),
 ]
 
 
@@ -256,6 +283,18 @@ def apply_migrations(conn: Any) -> list[int]:
                     ) VALUES (1, 'ollama', ?, ?, 4096, '2m', 0.7, 0, ?, ?);
                     """,
                     (default_model, default_host, DEFAULT_SYSTEM_PROMPT, now),
+                )
+            if version == 3:
+                now = datetime.now(timezone.utc).isoformat()
+                conn.execute(
+                    """
+                    INSERT OR IGNORE INTO voice_preferences (
+                        id, voice_enabled, microphone_enabled, stt_model, stt_language,
+                        tts_voice, tts_speed, auto_speak_responses, wake_word_enabled,
+                        vad_silence_ms, max_record_sec, updated_at
+                    ) VALUES (1, 1, 0, 'small.en', 'en', 'af_heart', 1.0, 1, 0, 900, 25, ?);
+                    """,
+                    (now,),
                 )
             conn.execute(
                 "INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?);",

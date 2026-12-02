@@ -11,6 +11,7 @@ from nova.ipc.protocol import (
     ConversationSummary,
     MessageRecord,
     ModelSettings,
+    VoicePreferences,
 )
 from nova.storage.database import EncryptedDatabase
 
@@ -98,6 +99,76 @@ class NovaRepository:
                         merged.temperature,
                         int(merged.thinking_enabled),
                         merged.system_prompt,
+                        now,
+                    ),
+                )
+            return merged
+
+    def get_voice_preferences(self) -> VoicePreferences:
+        with self._db.lock:
+            conn = self._db.connection()
+            row = conn.execute(
+                """
+                SELECT voice_enabled, microphone_enabled, input_device_id, input_device_name,
+                       output_device_id, output_device_name, stt_model, stt_language,
+                       tts_voice, tts_speed, auto_speak_responses, wake_word_enabled,
+                       wake_word_model_path, vad_silence_ms, max_record_sec
+                FROM voice_preferences WHERE id = 1;
+                """
+            ).fetchone()
+            if row is None:
+                return VoicePreferences()
+            return VoicePreferences(
+                voice_enabled=bool(row["voice_enabled"]),
+                microphone_enabled=bool(row["microphone_enabled"]),
+                input_device_id=row["input_device_id"],
+                input_device_name=row["input_device_name"],
+                output_device_id=row["output_device_id"],
+                output_device_name=row["output_device_name"],
+                stt_model=row["stt_model"],
+                stt_language=row["stt_language"],
+                tts_voice=row["tts_voice"],
+                tts_speed=float(row["tts_speed"]),
+                auto_speak_responses=bool(row["auto_speak_responses"]),
+                wake_word_enabled=bool(row["wake_word_enabled"]),
+                wake_word_model_path=row["wake_word_model_path"],
+                vad_silence_ms=int(row["vad_silence_ms"]),
+                max_record_sec=int(row["max_record_sec"]),
+            )
+
+    def update_voice_preferences(self, updates: dict[str, Any]) -> VoicePreferences:
+        with self._db.lock:
+            current = self.get_voice_preferences()
+            merged = VoicePreferences.model_validate({**current.model_dump(), **updates})
+            now = _utc_now()
+            conn = self._db.connection()
+            with conn:
+                conn.execute(
+                    """
+                    UPDATE voice_preferences
+                    SET voice_enabled = ?, microphone_enabled = ?, input_device_id = ?,
+                        input_device_name = ?, output_device_id = ?, output_device_name = ?,
+                        stt_model = ?, stt_language = ?, tts_voice = ?, tts_speed = ?,
+                        auto_speak_responses = ?, wake_word_enabled = ?, wake_word_model_path = ?,
+                        vad_silence_ms = ?, max_record_sec = ?, updated_at = ?
+                    WHERE id = 1;
+                    """,
+                    (
+                        int(merged.voice_enabled),
+                        int(merged.microphone_enabled),
+                        merged.input_device_id,
+                        merged.input_device_name,
+                        merged.output_device_id,
+                        merged.output_device_name,
+                        merged.stt_model,
+                        merged.stt_language,
+                        merged.tts_voice,
+                        float(merged.tts_speed),
+                        int(merged.auto_speak_responses),
+                        int(merged.wake_word_enabled),
+                        merged.wake_word_model_path,
+                        int(merged.vad_silence_ms),
+                        int(merged.max_record_sec),
                         now,
                     ),
                 )
