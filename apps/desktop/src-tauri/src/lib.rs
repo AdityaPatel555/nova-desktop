@@ -23,7 +23,10 @@ use crate::commands::{
     list_workspace_roots, remove_workspace_root, rename_conversation, resolve_task_approval,
     restart_intelligence_service, send_echo_message, submit_agent_task,
     submit_conversation_message, toggle_or_focus_window_impl, toggle_window_visibility,
-    update_model_settings, AppState, ShortcutStatus,
+    update_model_settings, voice_audio_test, voice_configure_input, voice_configure_output,
+    voice_get_status, voice_list_devices, voice_recording_cancel, voice_recording_start,
+    voice_recording_stop, voice_speech_speak, voice_speech_stop, voice_transcription_cancel,
+    voice_wake_word_configure, AppState, ShortcutStatus,
 };
 use crate::ipc::EventEnvelope;
 use crate::lifecycle::{ServiceSnapshot, Supervisor, SupervisorSink};
@@ -186,6 +189,18 @@ pub fn run() {
             list_agent_tasks,
             get_agent_task,
             resolve_task_approval,
+            voice_get_status,
+            voice_list_devices,
+            voice_configure_input,
+            voice_configure_output,
+            voice_recording_start,
+            voice_recording_stop,
+            voice_recording_cancel,
+            voice_transcription_cancel,
+            voice_speech_speak,
+            voice_speech_stop,
+            voice_wake_word_configure,
+            voice_audio_test,
         ])
         .build(tauri::generate_context!())
         .expect("error while building NOVA tauri application");

@@ -2,10 +2,12 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use nova_desktop_lib::error::NovaError;
 use nova_desktop_lib::ipc::{
     AgentSubmitResponse, AgentTaskDetailResponse, CancelConversationResponse,
     ConversationDetailResponse, EmergencyStopResponse, EventEnvelope, SettingsResponse,
-    SubmitConversationResponse, ToolsListResponse,
+    SubmitConversationResponse, ToolsListResponse, VoiceAudioTestResponse, VoiceDevicesResponse,
+    VoiceStatusResponse,
 };
 use nova_desktop_lib::lifecycle::{
     NoopSink, ServiceSnapshot, Supervisor, SupervisorSink, SupervisorState,
@@ -720,4 +722,103 @@ async fn m3_rust_python_agent_broker_approval_and_real_qwen_e2e() {
     assert_eq!(detail_write.approvals[0].status, "approved");
 
     supervisor2.shutdown().await;
+}
+
+#[tokio::test]
+async fn m4_voice_ipc_privacy_persistence_and_audio_test() {
+    use serde_json::json;
+
+    let data = TempDataGuard::new("m4_voice");
+    let config = test_config_with_data(data.path());
+    let sink = Arc::new(RecordingSink::new());
+    let supervisor = Supervisor::new(config.clone(), sink.clone());
+
+    let snapshot = supervisor
+        .start()
+        .await
+        .expect("Supervisor should start with M4 voice support");
+    let pid = snapshot.pid.expect("Python PID should exist");
+    let hs = snapshot.handshake.expect("Handshake should succeed");
+    assert!(
+        hs.capabilities.contains(&"voice-local-stt-tts".to_string()),
+        "Handshake capabilities should advertise M4 voice: {:?}",
+        hs.capabilities
+    );
+    assert!(hs.methods.contains(&"voice.status.get".to_string()));
+    assert!(hs.methods.contains(&"voice.recording.start".to_string()));
+    assert!(hs.methods.contains(&"voice.speech.speak".to_string()));
+
+    // 1. Default privacy: microphone disabled and wake-word disabled
+    let status: VoiceStatusResponse = supervisor
+        .call_ipc("voice.status.get", json!({}))
+        .await
+        .expect("voice.status.get should succeed");
+    assert!(!status.preferences.microphone_enabled);
+    assert!(!status.preferences.wake_word_enabled);
+    assert_eq!(status.state, "idle");
+    assert_eq!(status.microphone_status, "off");
+
+    let rec_err = supervisor
+        .call_ipc::<serde_json::Value>("voice.recording.start", json!({ "mode": "push_to_talk" }))
+        .await
+        .expect_err("Recording must fail closed while microphone_enabled is false");
+    assert!(matches!(
+        rec_err,
+        NovaError::IpcProtocol { code, .. } if code == "MICROPHONE_DISABLED"
+    ));
+
+    // 2. Device enumeration
+    let devices: VoiceDevicesResponse = supervisor
+        .call_ipc("voice.devices.list", json!({}))
+        .await
+        .expect("voice.devices.list should succeed");
+    assert!(!devices.outputs.is_empty(), "Expected local audio outputs");
+
+    // 3. Configure voice preferences, verify honest wake-word availability rejection, and test speaker output
+    let updated: VoiceStatusResponse = supervisor
+        .call_ipc(
+            "voice.input.configure",
+            json!({ "microphone_enabled": true, "stt_model": "base.en" }),
+        )
+        .await
+        .expect("voice.input.configure should succeed");
+    assert!(updated.preferences.microphone_enabled);
+    assert_eq!(updated.preferences.stt_model, "base.en");
+
+    let ww_err = supervisor
+        .call_ipc::<serde_json::Value>("voice.wake_word.configure", json!({ "enabled": true }))
+        .await
+        .expect_err("Wake-word enable without verified model must return explicit error");
+    assert!(matches!(
+        ww_err,
+        NovaError::IpcProtocol { code, .. } if code == "WAKE_WORD_UNAVAILABLE"
+    ));
+
+    let spk_test: VoiceAudioTestResponse = supervisor
+        .call_ipc(
+            "voice.audio.test",
+            json!({ "action": "speaker_test", "text": "Check.", "duration_ms": 250 }),
+        )
+        .await
+        .expect("voice.audio.test speaker_test should succeed");
+    assert!(spk_test.passed);
+    assert_eq!(spk_test.action, "speaker_test");
+
+    // 4. Restart supervisor and confirm SQLCipher persisted voice preferences across restart
+    supervisor.shutdown().await;
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert!(!is_pid_alive(pid), "Python PID should exit cleanly");
+
+    let supervisor2 = Supervisor::new(config, Arc::new(NoopSink));
+    supervisor2.start().await.expect("second start ok");
+    let status2: VoiceStatusResponse = supervisor2
+        .call_ipc("voice.status.get", json!({}))
+        .await
+        .expect("persisted voice status");
+    assert!(status2.preferences.microphone_enabled);
+    assert_eq!(status2.preferences.stt_model, "base.en");
+    let pid2 = supervisor2.snapshot().pid.expect("second PID");
+    supervisor2.shutdown().await;
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert!(!is_pid_alive(pid2), "Second Python PID should exit cleanly");
 }

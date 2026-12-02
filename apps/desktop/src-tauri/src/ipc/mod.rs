@@ -395,6 +395,127 @@ pub struct EmergencyStopResponse {
     pub cancelled_tasks: Vec<String>,
 }
 
+// --- M4 Voice Interaction & Local Speech Contracts ---
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AudioDeviceInfo {
+    pub id: String,
+    pub name: String,
+    pub kind: String,
+    pub host_api: String,
+    pub max_channels: u32,
+    pub default_sample_rate: f64,
+    #[serde(default)]
+    pub is_default: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VoiceDevicesResponse {
+    pub inputs: Vec<AudioDeviceInfo>,
+    pub outputs: Vec<AudioDeviceInfo>,
+    pub default_input: Option<AudioDeviceInfo>,
+    pub default_output: Option<AudioDeviceInfo>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VoicePreferences {
+    pub voice_enabled: bool,
+    pub microphone_enabled: bool,
+    pub input_device_id: Option<String>,
+    pub input_device_name: Option<String>,
+    pub output_device_id: Option<String>,
+    pub output_device_name: Option<String>,
+    pub stt_model: String,
+    pub stt_language: String,
+    pub tts_voice: String,
+    pub tts_speed: f64,
+    pub auto_speak_responses: bool,
+    pub wake_word_enabled: bool,
+    pub wake_word_model_path: Option<String>,
+    pub vad_silence_ms: u32,
+    pub max_record_sec: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VoiceWakeWordStatus {
+    pub available: bool,
+    pub enabled: bool,
+    pub running: bool,
+    pub phrase: String,
+    pub provider: String,
+    pub license_status: String,
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VoiceStatusResponse {
+    pub state: String,
+    pub microphone_status: String,
+    pub epoch: u64,
+    pub active_recording_id: Option<String>,
+    pub active_speech_id: Option<String>,
+    pub active_task_id: Option<String>,
+    pub active_session_id: Option<String>,
+    pub last_error: Option<String>,
+    pub preferences: VoicePreferences,
+    pub tts_assets_ready: bool,
+    #[serde(default)]
+    pub available_tts_voices: Vec<String>,
+    pub wake_word: VoiceWakeWordStatus,
+    #[serde(default)]
+    pub licenses: Value,
+    #[serde(default)]
+    pub last_metrics: Value,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VoiceRecordingStartResponse {
+    pub recording_id: String,
+    pub epoch: u64,
+    pub input_device: AudioDeviceInfo,
+    pub state: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VoiceRecordingStopResponse {
+    pub recording_id: String,
+    pub audio_duration_ms: f64,
+    pub transcribing: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VoiceCancelResponse {
+    pub cancelled: bool,
+    pub recording_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VoiceSpeechSpeakResponse {
+    pub speech_id: String,
+    pub voice: String,
+    pub speed: f64,
+    pub state: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VoiceSpeechStopResponse {
+    pub stopped: bool,
+    pub speech_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VoiceAudioTestResponse {
+    pub action: String,
+    pub passed: bool,
+    pub device_name: Option<String>,
+    pub duration_ms: Option<f64>,
+    pub rms_level: Option<f64>,
+    pub peak_level: Option<f64>,
+    pub engine: Option<String>,
+    pub playback_ms: Option<f64>,
+    pub total_ms: Option<f64>,
+}
+
 pub fn check_protocol_version(version: &str) -> Result<(), NovaError> {
     let Some((major_str, minor_str)) = version.split_once('.') else {
         return Err(NovaError::IpcProtocol {
@@ -532,5 +653,59 @@ mod tests {
             bad_json,
             Err(NovaError::IpcProtocol { code, .. }) if code == "PARSE_ERROR"
         ));
+    }
+
+    #[test]
+    fn parses_m4_voice_events_and_status_responses() {
+        let evt = parse_incoming_line(
+            r#"{"protocol_version":"1.1","event":"voice.state.changed","sequence":4,"payload":{"state":"recording","previous_state":"idle","microphone_status":"recording","epoch":2,"reason":"recording_started"}}"#,
+        )
+        .expect("should parse M4 voice.state.changed event");
+        assert!(matches!(evt, IncomingMessage::Event(e) if e.event == "voice.state.changed"));
+
+        let status: VoiceStatusResponse = serde_json::from_str(
+            r#"{
+                "state":"idle",
+                "microphone_status":"off",
+                "epoch":0,
+                "active_recording_id":null,
+                "active_speech_id":null,
+                "active_task_id":null,
+                "active_session_id":null,
+                "last_error":null,
+                "preferences":{
+                    "voice_enabled":true,
+                    "microphone_enabled":false,
+                    "input_device_id":null,
+                    "input_device_name":null,
+                    "output_device_id":null,
+                    "output_device_name":null,
+                    "stt_model":"small.en",
+                    "stt_language":"en",
+                    "tts_voice":"af_heart",
+                    "tts_speed":1.0,
+                    "auto_speak_responses":true,
+                    "wake_word_enabled":false,
+                    "wake_word_model_path":null,
+                    "vad_silence_ms":900,
+                    "max_record_sec":25
+                },
+                "tts_assets_ready":true,
+                "available_tts_voices":["af_heart"],
+                "wake_word":{
+                    "available":false,
+                    "enabled":false,
+                    "running":false,
+                    "phrase":"Hey NOVA",
+                    "provider":"openwakeword",
+                    "license_status":"model_missing",
+                    "reason":"No verified Hey NOVA model"
+                }
+            }"#,
+        )
+        .expect("should deserialize VoiceStatusResponse");
+        assert!(!status.preferences.microphone_enabled);
+        assert_eq!(status.preferences.stt_model, "small.en");
+        assert!(!status.wake_word.available);
     }
 }

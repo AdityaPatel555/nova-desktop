@@ -8,7 +8,10 @@ use crate::ipc::{
     AgentTaskListResponse, CancelConversationResponse, ConversationDeleteResponse,
     ConversationDetailResponse, ConversationListResponse, ConversationSingleResponse, EchoResult,
     EmergencyStopResponse, HealthResult, ModelInspectResponse, SettingsResponse,
-    SettingsUpdateResponse, SubmitConversationResponse, ToolsListResponse, WorkspaceRootsResponse,
+    SettingsUpdateResponse, SubmitConversationResponse, ToolsListResponse, VoiceAudioTestResponse,
+    VoiceCancelResponse, VoiceDevicesResponse, VoiceRecordingStartResponse,
+    VoiceRecordingStopResponse, VoiceSpeechSpeakResponse, VoiceSpeechStopResponse,
+    VoiceStatusResponse, WorkspaceRootsResponse,
 };
 use crate::lifecycle::{ServiceSnapshot, Supervisor};
 
@@ -546,6 +549,306 @@ pub async fn resolve_task_approval(
                 "decided_by": "user_ui",
             }),
         )
+        .await
+        .map_err(|e| e.into_command_error())
+}
+
+// --- M4 Voice Interaction & Local Speech Commands ---
+
+#[derive(Debug, Deserialize)]
+pub struct VoiceInputPatch {
+    pub voice_enabled: Option<bool>,
+    pub microphone_enabled: Option<bool>,
+    pub input_device_id: Option<String>,
+    pub input_device_name: Option<String>,
+    pub stt_model: Option<String>,
+    pub stt_language: Option<String>,
+    pub vad_silence_ms: Option<u32>,
+    pub max_record_sec: Option<u32>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct VoiceOutputPatch {
+    pub output_device_id: Option<String>,
+    pub output_device_name: Option<String>,
+    pub tts_voice: Option<String>,
+    pub tts_speed: Option<f64>,
+    pub auto_speak_responses: Option<bool>,
+}
+
+#[tauri::command]
+pub async fn voice_get_status(
+    state: State<'_, AppState>,
+) -> Result<VoiceStatusResponse, CommandError> {
+    state
+        .supervisor
+        .call_ipc("voice.status.get", json!({}))
+        .await
+        .map_err(|e| e.into_command_error())
+}
+
+#[tauri::command]
+pub async fn voice_list_devices(
+    state: State<'_, AppState>,
+) -> Result<VoiceDevicesResponse, CommandError> {
+    state
+        .supervisor
+        .call_ipc("voice.devices.list", json!({}))
+        .await
+        .map_err(|e| e.into_command_error())
+}
+
+#[tauri::command]
+pub async fn voice_configure_input(
+    state: State<'_, AppState>,
+    patch: VoiceInputPatch,
+) -> Result<VoiceStatusResponse, CommandError> {
+    let mut params = serde_json::Map::new();
+    if let Some(v) = patch.voice_enabled {
+        params.insert("voice_enabled".into(), json!(v));
+    }
+    if let Some(v) = patch.microphone_enabled {
+        params.insert("microphone_enabled".into(), json!(v));
+    }
+    if let Some(v) = patch.input_device_id {
+        params.insert("input_device_id".into(), json!(v));
+    }
+    if let Some(v) = patch.input_device_name {
+        params.insert("input_device_name".into(), json!(v));
+    }
+    if let Some(v) = patch.stt_model {
+        params.insert("stt_model".into(), json!(v));
+    }
+    if let Some(v) = patch.stt_language {
+        params.insert("stt_language".into(), json!(v));
+    }
+    if let Some(v) = patch.vad_silence_ms {
+        params.insert("vad_silence_ms".into(), json!(v));
+    }
+    if let Some(v) = patch.max_record_sec {
+        params.insert("max_record_sec".into(), json!(v));
+    }
+    state
+        .supervisor
+        .call_ipc("voice.input.configure", Value::Object(params))
+        .await
+        .map_err(|e| e.into_command_error())
+}
+
+#[tauri::command]
+pub async fn voice_configure_output(
+    state: State<'_, AppState>,
+    patch: VoiceOutputPatch,
+) -> Result<VoiceStatusResponse, CommandError> {
+    let mut params = serde_json::Map::new();
+    if let Some(v) = patch.output_device_id {
+        params.insert("output_device_id".into(), json!(v));
+    }
+    if let Some(v) = patch.output_device_name {
+        params.insert("output_device_name".into(), json!(v));
+    }
+    if let Some(v) = patch.tts_voice {
+        params.insert("tts_voice".into(), json!(v));
+    }
+    if let Some(v) = patch.tts_speed {
+        params.insert("tts_speed".into(), json!(v));
+    }
+    if let Some(v) = patch.auto_speak_responses {
+        params.insert("auto_speak_responses".into(), json!(v));
+    }
+    state
+        .supervisor
+        .call_ipc("voice.output.configure", Value::Object(params))
+        .await
+        .map_err(|e| e.into_command_error())
+}
+
+#[tauri::command]
+pub async fn voice_recording_start(
+    state: State<'_, AppState>,
+    mode: Option<String>,
+    route: Option<String>,
+    auto_submit: Option<bool>,
+    conversation_id: Option<String>,
+    thinking_enabled: Option<bool>,
+) -> Result<VoiceRecordingStartResponse, CommandError> {
+    if state.supervisor.broker().is_emergency_stopped() {
+        return Err(CommandError {
+            code: "EMERGENCY_STOP_ACTIVE".to_string(),
+            message: "Emergency stop is active; microphone capture is blocked.".to_string(),
+            retryable: false,
+        });
+    }
+    let mut params = serde_json::Map::new();
+    if let Some(m) = mode {
+        params.insert("mode".into(), json!(m));
+    }
+    if let Some(r) = route {
+        params.insert("route".into(), json!(r));
+    }
+    if let Some(a) = auto_submit {
+        params.insert("auto_submit".into(), json!(a));
+    }
+    if let Some(cid) = conversation_id {
+        params.insert("conversation_id".into(), json!(cid));
+    }
+    if let Some(th) = thinking_enabled {
+        params.insert("thinking_enabled".into(), json!(th));
+    }
+    state
+        .supervisor
+        .call_ipc("voice.recording.start", Value::Object(params))
+        .await
+        .map_err(|e| e.into_command_error())
+}
+
+#[tauri::command]
+pub async fn voice_recording_stop(
+    state: State<'_, AppState>,
+    recording_id: Option<String>,
+) -> Result<VoiceRecordingStopResponse, CommandError> {
+    let mut params = serde_json::Map::new();
+    if let Some(rid) = recording_id {
+        params.insert("recording_id".into(), json!(rid));
+    }
+    state
+        .supervisor
+        .call_ipc("voice.recording.stop", Value::Object(params))
+        .await
+        .map_err(|e| e.into_command_error())
+}
+
+#[tauri::command]
+pub async fn voice_recording_cancel(
+    state: State<'_, AppState>,
+    recording_id: Option<String>,
+    reason: Option<String>,
+) -> Result<VoiceCancelResponse, CommandError> {
+    let mut params = serde_json::Map::new();
+    if let Some(rid) = recording_id {
+        params.insert("recording_id".into(), json!(rid));
+    }
+    if let Some(r) = reason {
+        params.insert("reason".into(), json!(r));
+    }
+    state
+        .supervisor
+        .call_ipc("voice.recording.cancel", Value::Object(params))
+        .await
+        .map_err(|e| e.into_command_error())
+}
+
+#[tauri::command]
+pub async fn voice_transcription_cancel(
+    state: State<'_, AppState>,
+    recording_id: Option<String>,
+    reason: Option<String>,
+) -> Result<VoiceCancelResponse, CommandError> {
+    let mut params = serde_json::Map::new();
+    if let Some(rid) = recording_id {
+        params.insert("recording_id".into(), json!(rid));
+    }
+    if let Some(r) = reason {
+        params.insert("reason".into(), json!(r));
+    }
+    state
+        .supervisor
+        .call_ipc("voice.transcription.cancel", Value::Object(params))
+        .await
+        .map_err(|e| e.into_command_error())
+}
+
+#[tauri::command]
+pub async fn voice_speech_speak(
+    state: State<'_, AppState>,
+    text: String,
+    voice: Option<String>,
+    speed: Option<f64>,
+    interrupt_existing: Option<bool>,
+) -> Result<VoiceSpeechSpeakResponse, CommandError> {
+    if state.supervisor.broker().is_emergency_stopped() {
+        return Err(CommandError {
+            code: "EMERGENCY_STOP_ACTIVE".to_string(),
+            message: "Emergency stop is active; voice output is blocked.".to_string(),
+            retryable: false,
+        });
+    }
+    let mut params = serde_json::Map::new();
+    params.insert("text".into(), json!(text));
+    if let Some(v) = voice {
+        params.insert("voice".into(), json!(v));
+    }
+    if let Some(s) = speed {
+        params.insert("speed".into(), json!(s));
+    }
+    if let Some(i) = interrupt_existing {
+        params.insert("interrupt_existing".into(), json!(i));
+    }
+    state
+        .supervisor
+        .call_ipc("voice.speech.speak", Value::Object(params))
+        .await
+        .map_err(|e| e.into_command_error())
+}
+
+#[tauri::command]
+pub async fn voice_speech_stop(
+    state: State<'_, AppState>,
+    speech_id: Option<String>,
+    reason: Option<String>,
+) -> Result<VoiceSpeechStopResponse, CommandError> {
+    let mut params = serde_json::Map::new();
+    if let Some(sid) = speech_id {
+        params.insert("speech_id".into(), json!(sid));
+    }
+    if let Some(r) = reason {
+        params.insert("reason".into(), json!(r));
+    }
+    state
+        .supervisor
+        .call_ipc("voice.speech.stop", Value::Object(params))
+        .await
+        .map_err(|e| e.into_command_error())
+}
+
+#[tauri::command]
+pub async fn voice_wake_word_configure(
+    state: State<'_, AppState>,
+    enabled: bool,
+    model_path: Option<String>,
+) -> Result<VoiceStatusResponse, CommandError> {
+    let mut params = serde_json::Map::new();
+    params.insert("enabled".into(), json!(enabled));
+    if let Some(mp) = model_path {
+        params.insert("model_path".into(), json!(mp));
+    }
+    state
+        .supervisor
+        .call_ipc("voice.wake_word.configure", Value::Object(params))
+        .await
+        .map_err(|e| e.into_command_error())
+}
+
+#[tauri::command]
+pub async fn voice_audio_test(
+    state: State<'_, AppState>,
+    action: Option<String>,
+    text: Option<String>,
+    duration_ms: Option<u32>,
+) -> Result<VoiceAudioTestResponse, CommandError> {
+    let mut params = serde_json::Map::new();
+    if let Some(a) = action {
+        params.insert("action".into(), json!(a));
+    }
+    if let Some(t) = text {
+        params.insert("text".into(), json!(t));
+    }
+    if let Some(d) = duration_ms {
+        params.insert("duration_ms".into(), json!(d));
+    }
+    state
+        .supervisor
+        .call_ipc("voice.audio.test", Value::Object(params))
         .await
         .map_err(|e| e.into_command_error())
 }
