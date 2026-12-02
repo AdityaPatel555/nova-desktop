@@ -371,18 +371,155 @@ describe('NOVA M2 Desktop Shell', () => {
     expect(screen.getByRole('button', { name: /Compact Orb Panel/i })).toBeInTheDocument();
   });
 
-  it('surfaces errors and Error orb state when Python service fails', async () => {
-    const { host } = createMockHost(
+  it('creates, switches, renames, and deletes conversations with confirmation and renders GFM tables/code', async () => {
+    const convA: ConversationSummary = {
+      id: 'conv_a',
+      title: 'Alpha Thread',
+      created_at: '2026-12-02T09:00:00Z',
+      updated_at: '2026-12-02T09:00:01Z',
+      model: 'qwen3.5:9b',
+      provider: 'ollama',
+      thinking_enabled: false,
+      message_count: 2,
+    };
+    const convB: ConversationSummary = {
+      id: 'conv_b',
+      title: 'Beta Thread',
+      created_at: '2026-12-02T08:50:00Z',
+      updated_at: '2026-12-02T08:50:01Z',
+      model: 'qwen3.5:9b',
+      provider: 'ollama',
+      thinking_enabled: true,
+      message_count: 2,
+    };
+    const { host } = createMockHost(makeSnapshot(), [convA, convB]);
+    (host.getConversation as ReturnType<typeof vi.fn>).mockImplementation(async (id: string) => ({
+      conversation: id === 'conv_b' ? convB : convA,
+      messages: [
+        {
+          id: `${id}_u`,
+          conversation_id: id,
+          role: 'user',
+          content: `Prompt for ${id}`,
+          created_at: '2026-12-02T09:00:00Z',
+          status: 'completed',
+        },
+        {
+          id: `${id}_a`,
+          conversation_id: id,
+          role: 'assistant',
+          content:
+            id === 'conv_b'
+              ? '| Metric | Value |\n|---|---|\n| Speed | Fast |\n\n```python\nprint("beta")\n```'
+              : 'Alpha answer',
+          created_at: '2026-12-02T09:00:01Z',
+          status: 'completed',
+        },
+      ],
+    }));
+
+    render(<App host={host} />);
+
+    await waitFor(() => {
+      expect(screen.getByText('Alpha answer')).toBeInTheDocument();
+    });
+
+    // Switch conversation to Beta Thread and verify GFM table + code block
+    fireEvent.click(screen.getByText('Beta Thread'));
+    await waitFor(() => {
+      expect(screen.getByText('Speed')).toBeInTheDocument();
+    });
+    expect(screen.getByText('Fast').tagName).toBe('TD');
+    expect(screen.getByText('print("beta")')).toBeInTheDocument();
+
+    // Rename Alpha Thread
+    fireEvent.click(screen.getByRole('button', { name: 'Rename Alpha Thread' }));
+    const renameInput = screen.getByLabelText('Rename conversation title');
+    fireEvent.change(renameInput, { target: { value: 'Alpha Renamed' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Save title' }));
+    await waitFor(() => {
+      expect(host.renameConversation).toHaveBeenCalledWith('conv_a', 'Alpha Renamed');
+    });
+
+    // Delete Beta Thread with confirmation
+    fireEvent.click(screen.getByRole('button', { name: 'Delete Beta Thread' }));
+    expect(screen.getByText('Delete chat?')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Confirm' }));
+    await waitFor(() => {
+      expect(host.deleteConversation).toHaveBeenCalledWith('conv_b');
+    });
+
+    // Start new conversation draft and verify first message submits without prior conversationId
+    fireEvent.click(screen.getByRole('button', { name: /New Conversation/i }));
+    expect(screen.getByRole('heading', { name: 'New conversation' })).toBeInTheDocument();
+    expect(screen.getByText(/Local Qwen Conversation/i)).toBeInTheDocument();
+    fireEvent.change(screen.getByLabelText('Conversation message input'), {
+      target: { value: 'Brand new topic' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Send message' }));
+    await waitFor(() => {
+      expect(host.submitConversationMessage).toHaveBeenCalledWith({
+        conversationId: undefined,
+        content: 'Brand new topic',
+        thinkingEnabled: false,
+      });
+    });
+  });
+
+  it('surfaces errors and Error orb state when Python service fails or conversation.failed arrives', async () => {
+    const { host: failedHost } = createMockHost(
       makeSnapshot({
         state: 'failed',
         pid: null,
         last_error: 'Python process crashed repeatedly',
       }),
     );
-    render(<App host={host} />);
+    const { unmount } = render(<App host={failedHost} />);
 
     await waitFor(() => {
       expect(screen.getByRole('button', { name: /NOVA orb state: Error/i })).toBeInTheDocument();
     });
+    unmount();
+
+    // Runtime conversation.failed + CompactPanel empty cancelled fallback
+    const { host, emitEvent } = createMockHost(makeSnapshot());
+    render(<App host={host} />);
+    await waitFor(() => {
+      expect(screen.getByLabelText('Conversation message input')).toBeInTheDocument();
+    });
+
+    const input = screen.getByLabelText('Conversation message input');
+    fireEvent.change(input, { target: { value: 'Trigger error' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Send message' }));
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: 'Stop generation' })).toBeInTheDocument();
+    });
+
+    act(() => {
+      emitEvent({
+        protocol_version: '1.1',
+        event: 'conversation.failed',
+        sequence: 1,
+        correlation_id: 'r_err',
+        payload: {
+          session_id: 'sess_1',
+          conversation_id: 'conv_1',
+          message_id: 'msg_a_1',
+          partial_content: '',
+          status: 'failed',
+          error_code: 'OLLAMA_UNREACHABLE',
+          error_message: 'Ollama daemon offline',
+        },
+      });
+    });
+
+    await waitFor(() => {
+      expect(screen.getByRole('alert')).toHaveTextContent('Ollama daemon offline');
+    });
+    expect(screen.getByRole('button', { name: /NOVA orb state: Error/i })).toBeInTheDocument();
+
+    // CompactPanel displays fallback status/error text rather than blank area
+    fireEvent.click(screen.getByRole('button', { name: /Compact Orb Panel/i }));
+    expect(screen.getAllByText('Ollama daemon offline').length).toBeGreaterThanOrEqual(1);
   });
 });

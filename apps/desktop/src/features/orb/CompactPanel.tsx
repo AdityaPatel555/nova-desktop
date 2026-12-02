@@ -111,8 +111,12 @@ export function CompactPanel({
             <div className="text-xs text-cyan-300">
               {reasoningActive ? 'Reasoning with Qwen...' : 'Generating response...'}
             </div>
-          ) : (
+          ) : latestAssistantMessage.content ? (
             <MarkdownContent content={latestAssistantMessage.content} />
+          ) : (
+            <div className="text-xs italic text-zinc-500">
+              {latestAssistantMessage.error_message ?? `Response ${latestAssistantMessage.status}.`}
+            </div>
           )}
         </div>
       )}

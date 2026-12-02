@@ -78,6 +78,8 @@ export function App({ host = novaHost }: AppProps) {
   const activeSessionRef = useRef<string | null>(null);
   const activeConvIdRef = useRef<string | null>(null);
   const loadedOnceRef = useRef(false);
+  const searchQueryRef = useRef('');
+  searchQueryRef.current = searchQuery;
 
   const runningInTauri = host !== novaHost || isTauriRuntime();
 
@@ -113,17 +115,18 @@ export function App({ host = novaHost }: AppProps) {
 
   const loadInitialM2Data = useCallback(async () => {
     try {
-      const [settingsRes, convListRes] = await Promise.all([
-        host.getModelSettings(),
-        host.listConversations(100),
-      ]);
-      setSettings(settingsRes.settings);
-      setOllamaStatus(settingsRes.ollama);
-      setThinkingEnabled(settingsRes.settings.thinking_enabled);
-      setConversations(convListRes.conversations);
-      if (convListRes.conversations.length > 0 && !activeConvIdRef.current) {
-        await loadConversationDetail(convListRes.conversations[0].id);
-      }
+      const convPromise = host.listConversations(100).then(async (convListRes) => {
+        setConversations(convListRes.conversations);
+        if (convListRes.conversations.length > 0 && !activeConvIdRef.current) {
+          await loadConversationDetail(convListRes.conversations[0].id);
+        }
+      });
+      const settingsPromise = host.getModelSettings().then((settingsRes) => {
+        setSettings(settingsRes.settings);
+        setOllamaStatus(settingsRes.ollama);
+        setThinkingEnabled(settingsRes.settings.thinking_enabled);
+      });
+      await Promise.all([convPromise, settingsPromise]);
     } catch (err) {
       setChatError(formatCommandError(err));
     }
@@ -225,7 +228,7 @@ export function App({ host = novaHost }: AppProps) {
               ),
             );
           }
-          void refreshConversations(searchQuery);
+          void refreshConversations(searchQueryRef.current);
           return;
         }
 
@@ -241,7 +244,7 @@ export function App({ host = novaHost }: AppProps) {
               ),
             );
           }
-          void refreshConversations(searchQuery);
+          void refreshConversations(searchQueryRef.current);
           return;
         }
 
@@ -267,7 +270,7 @@ export function App({ host = novaHost }: AppProps) {
               ),
             );
           }
-          void refreshConversations(searchQuery);
+          void refreshConversations(searchQueryRef.current);
         }
       });
 
@@ -282,9 +285,10 @@ export function App({ host = novaHost }: AppProps) {
     void init();
     return () => {
       active = false;
+      loadedOnceRef.current = false;
       for (const unlisten of unlisteners) unlisten();
     };
-  }, [host, loadInitialM2Data, refreshConversations, runningInTauri, searchQuery]);
+  }, [host, loadInitialM2Data, refreshConversations, runningInTauri]);
 
   // Search conversations when searchQuery changes
   useEffect(() => {
