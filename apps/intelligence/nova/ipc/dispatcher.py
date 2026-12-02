@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import os
 import sys
+import threading
 import time
 from datetime import datetime, timezone
 from typing import Any, Callable
@@ -12,9 +13,17 @@ from typing import Any, Callable
 from pydantic import ValidationError
 
 from nova import __version__
+from nova.chat.service import ChatService, ConversationBusyError
 from nova.ipc.parser import IpcProtocolError
 from nova.ipc.protocol import (
     PROTOCOL_VERSION,
+    ConversationCancelParams,
+    ConversationCreateParams,
+    ConversationDeleteParams,
+    ConversationGetParams,
+    ConversationListParams,
+    ConversationRenameParams,
+    ConversationSubmitParams,
     EchoParams,
     EchoResult,
     ErrorCode,
@@ -24,13 +33,19 @@ from nova.ipc.protocol import (
     HandshakeParams,
     HandshakeResult,
     HealthResult,
+    ModelsInspectParams,
     OllamaStatus,
     RequestEnvelope,
     ResponseEnvelope,
+    SettingsUpdateParams,
     ShutdownParams,
     ShutdownResult,
 )
-from nova.models.ollama import check_ollama_availability
+from nova.models.ollama import OllamaProvider, check_ollama_availability
+from nova.models.provider import ModelProvider
+from nova.storage.database import DatabaseUnavailableError
+from nova.storage.keyring_dpapi import EncryptionKeyError
+from nova.storage.repository import ConversationNotFoundError, NovaRepository
 
 logger = logging.getLogger("nova.ipc")
 
@@ -42,6 +57,16 @@ SUPPORTED_METHODS = [
     "system.health",
     "agent.echo",
     "system.shutdown",
+    "conversation.list",
+    "conversation.create",
+    "conversation.get",
+    "conversation.rename",
+    "conversation.delete",
+    "conversation.submit",
+    "conversation.cancel",
+    "settings.get",
+    "settings.update",
+    "models.inspect",
 ]
 
 METHOD_ALIASES = {
@@ -51,24 +76,52 @@ METHOD_ALIASES = {
 
 
 class IpcDispatcher:
-    """Dispatches validated IPC requests to M1 handlers."""
+    """Dispatches validated IPC requests to M1 and M2 handlers."""
 
     def __init__(
         self,
         *,
         emit_event: EventEmitter | None = None,
         ollama_checker: OllamaChecker | None = None,
+        repo: NovaRepository | None = None,
+        provider: ModelProvider | None = None,
+        db_error: tuple[str, str] | None = None,
         start_monotonic: float | None = None,
     ) -> None:
         self._emit_event = emit_event
-        self._ollama_checker = ollama_checker or check_ollama_availability
+        self._ollama_checker = ollama_checker
+        self._repo = repo
+        self._provider: ModelProvider = provider or OllamaProvider()
+        self._db_error = db_error
         self._start_monotonic = start_monotonic if start_monotonic is not None else time.monotonic()
         self._sequence = 0
+        self._seq_lock = threading.Lock()
         self.shutdown_requested = False
+        self._chat_service: ChatService | None = (
+            ChatService(
+                repo=self._repo,
+                provider=self._provider,
+                emit_event=self._emit_chat_event,
+            )
+            if self._repo is not None
+            else None
+        )
+
+    def set_storage_error(self, code: str, message: str) -> None:
+        self._db_error = (code, message)
+
+    def _emit_chat_event(
+        self,
+        event: str,
+        payload: dict[str, Any],
+        correlation_id: str | None,
+    ) -> EventEnvelope:
+        return self.emit(event, payload, correlation_id=correlation_id)
 
     def next_sequence(self) -> int:
-        self._sequence += 1
-        return self._sequence
+        with self._seq_lock:
+            self._sequence += 1
+            return self._sequence
 
     def emit(
         self,
@@ -87,6 +140,10 @@ class IpcDispatcher:
         if self._emit_event is not None:
             self._emit_event(envelope)
         return envelope
+
+    def shutdown_services(self) -> None:
+        if self._chat_service is not None:
+            self._chat_service.cancel_all_and_wait()
 
     def dispatch(self, request: RequestEnvelope) -> ResponseEnvelope | ErrorEnvelope:
         """Dispatch a validated RequestEnvelope and return ResponseEnvelope or ErrorEnvelope."""
@@ -107,6 +164,16 @@ class IpcDispatcher:
             "system.health": self._handle_health,
             "agent.echo": self._handle_echo,
             "system.shutdown": self._handle_shutdown,
+            "conversation.list": self._handle_conversation_list,
+            "conversation.create": self._handle_conversation_create,
+            "conversation.get": self._handle_conversation_get,
+            "conversation.rename": self._handle_conversation_rename,
+            "conversation.delete": self._handle_conversation_delete,
+            "conversation.submit": self._handle_conversation_submit,
+            "conversation.cancel": self._handle_conversation_cancel,
+            "settings.get": self._handle_settings_get,
+            "settings.update": self._handle_settings_update,
+            "models.inspect": self._handle_models_inspect,
         }
 
         handler = handlers.get(canonical_method)
@@ -133,6 +200,42 @@ class IpcDispatcher:
                     details={"errors": exc.errors(include_url=False)},
                 ),
             )
+        except ConversationNotFoundError as exc:
+            return ErrorEnvelope(
+                id=request.id,
+                error=ErrorDetail(
+                    code=ErrorCode.CONVERSATION_NOT_FOUND,
+                    message=str(exc),
+                    retryable=False,
+                ),
+            )
+        except ConversationBusyError as exc:
+            return ErrorEnvelope(
+                id=request.id,
+                error=ErrorDetail(
+                    code=ErrorCode.CONVERSATION_BUSY,
+                    message=str(exc),
+                    retryable=True,
+                ),
+            )
+        except EncryptionKeyError as exc:
+            return ErrorEnvelope(
+                id=request.id,
+                error=ErrorDetail(
+                    code=ErrorCode.ENCRYPTION_KEY_ERROR,
+                    message=str(exc),
+                    retryable=False,
+                ),
+            )
+        except DatabaseUnavailableError as exc:
+            return ErrorEnvelope(
+                id=request.id,
+                error=ErrorDetail(
+                    code=ErrorCode.DATABASE_UNAVAILABLE,
+                    message=str(exc),
+                    retryable=False,
+                ),
+            )
         except IpcProtocolError as exc:
             return ErrorEnvelope(
                 id=request.id,
@@ -154,6 +257,32 @@ class IpcDispatcher:
                 ),
             )
 
+    def _require_repo(self) -> NovaRepository:
+        if self._db_error is not None:
+            code, msg = self._db_error
+            if code == ErrorCode.ENCRYPTION_KEY_ERROR:
+                raise EncryptionKeyError(msg)
+            raise DatabaseUnavailableError(msg)
+        if self._repo is None:
+            raise DatabaseUnavailableError("Encrypted storage repository is not initialized.")
+        return self._repo
+
+    def _require_chat_service(self) -> ChatService:
+        self._require_repo()
+        assert self._chat_service is not None
+        return self._chat_service
+
+    def _check_ollama(self) -> OllamaStatus:
+        if self._ollama_checker is not None:
+            return self._ollama_checker()
+        if self._repo is not None and self._db_error is None:
+            try:
+                settings = self._repo.get_model_settings()
+                return self._provider.health_check(host=settings.host, target_model=settings.model)
+            except Exception:  # noqa: BLE001
+                pass
+        return check_ollama_availability()
+
     def _handle_handshake(self, request: RequestEnvelope) -> dict[str, Any]:
         params = HandshakeParams.model_validate(request.params)
         if params.supported_versions and PROTOCOL_VERSION not in params.supported_versions:
@@ -170,14 +299,19 @@ class IpcDispatcher:
             service_version=__version__,
             python_version=f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}",
             pid=os.getpid(),
-            capabilities=["ipc-ndjson-v1", "ollama-health-check"],
+            capabilities=[
+                "ipc-ndjson-v1",
+                "ollama-health-check",
+                "ollama-streaming-chat",
+                "sqlcipher-dpapi-storage",
+            ],
             methods=list(SUPPORTED_METHODS),
         )
         return result.model_dump()
 
     def _handle_health(self, _request: RequestEnvelope) -> dict[str, Any]:
-        ollama = self._ollama_checker()
-        status = "healthy" if ollama.reachable else "degraded"
+        ollama = self._check_ollama()
+        status = "healthy" if (ollama.reachable and self._db_error is None) else "degraded"
         uptime = max(0.0, round(time.monotonic() - self._start_monotonic, 3))
         result = HealthResult(
             status=status,
@@ -206,6 +340,7 @@ class IpcDispatcher:
     def _handle_shutdown(self, request: RequestEnvelope) -> dict[str, Any]:
         params = ShutdownParams.model_validate(request.params)
         self.shutdown_requested = True
+        self.shutdown_services()
         self.emit(
             "service.shutting_down",
             {"reason": params.reason},
@@ -213,3 +348,95 @@ class IpcDispatcher:
         )
         result = ShutdownResult(accepted=True, reason=params.reason)
         return result.model_dump()
+
+    def _handle_conversation_list(self, request: RequestEnvelope) -> dict[str, Any]:
+        params = ConversationListParams.model_validate(request.params)
+        repo = self._require_repo()
+        items = repo.list_conversations(limit=params.limit, search=params.search)
+        return {"conversations": [c.model_dump() for c in items]}
+
+    def _handle_conversation_create(self, request: RequestEnvelope) -> dict[str, Any]:
+        params = ConversationCreateParams.model_validate(request.params)
+        repo = self._require_repo()
+        conv = repo.create_conversation(
+            title=params.title,
+            model=params.model,
+            thinking_enabled=params.thinking_enabled,
+        )
+        return {"conversation": conv.model_dump()}
+
+    def _handle_conversation_get(self, request: RequestEnvelope) -> dict[str, Any]:
+        params = ConversationGetParams.model_validate(request.params)
+        repo = self._require_repo()
+        conv, msgs = repo.get_conversation(params.conversation_id)
+        return {
+            "conversation": conv.model_dump(),
+            "messages": [m.model_dump() for m in msgs],
+        }
+
+    def _handle_conversation_rename(self, request: RequestEnvelope) -> dict[str, Any]:
+        params = ConversationRenameParams.model_validate(request.params)
+        repo = self._require_repo()
+        conv = repo.rename_conversation(params.conversation_id, params.title)
+        return {"conversation": conv.model_dump()}
+
+    def _handle_conversation_delete(self, request: RequestEnvelope) -> dict[str, Any]:
+        params = ConversationDeleteParams.model_validate(request.params)
+        repo = self._require_repo()
+        deleted = repo.delete_conversation(params.conversation_id)
+        if not deleted:
+            raise ConversationNotFoundError(f"Conversation '{params.conversation_id}' not found.")
+        return {"deleted": True, "conversation_id": params.conversation_id}
+
+    def _handle_conversation_submit(self, request: RequestEnvelope) -> dict[str, Any]:
+        params = ConversationSubmitParams.model_validate(request.params)
+        chat_svc = self._require_chat_service()
+        return chat_svc.submit(
+            conversation_id=params.conversation_id,
+            content=params.content,
+            thinking_enabled=params.thinking_enabled,
+            session_id=params.session_id,
+            correlation_id=request.id,
+        )
+
+    def _handle_conversation_cancel(self, request: RequestEnvelope) -> dict[str, Any]:
+        params = ConversationCancelParams.model_validate(request.params)
+        chat_svc = self._require_chat_service()
+        cancelled, sid = chat_svc.cancel(
+            session_id=params.session_id,
+            conversation_id=params.conversation_id,
+        )
+        return {"cancelled": cancelled, "session_id": sid}
+
+    def _handle_settings_get(self, _request: RequestEnvelope) -> dict[str, Any]:
+        repo = self._require_repo()
+        settings = repo.get_model_settings()
+        ollama = self._provider.health_check(host=settings.host, target_model=settings.model)
+        return {
+            "settings": settings.model_dump(),
+            "ollama": ollama.model_dump(),
+        }
+
+    def _handle_settings_update(self, request: RequestEnvelope) -> dict[str, Any]:
+        params = SettingsUpdateParams.model_validate(request.params)
+        repo = self._require_repo()
+        updates = params.model_dump(exclude_none=True)
+        updated = repo.update_model_settings(updates)
+        return {"settings": updated.model_dump()}
+
+    def _handle_models_inspect(self, request: RequestEnvelope) -> dict[str, Any]:
+        params = ModelsInspectParams.model_validate(request.params)
+        if self._repo is not None and self._db_error is None:
+            settings = self._repo.get_model_settings()
+            host = settings.host
+            model = params.model or settings.model
+        else:
+            host = os.getenv("NOVA_OLLAMA_BASE_URL", "http://localhost:11434")
+            model = params.model or os.getenv("NOVA_OLLAMA_MODEL", "qwen3.5:9b")
+
+        ollama = self._provider.health_check(host=host, target_model=model)
+        info = self._provider.inspect_model(host, model) if ollama.reachable else None
+        return {
+            "ollama": ollama.model_dump(),
+            "model_info": info.model_dump() if info else None,
+        }
