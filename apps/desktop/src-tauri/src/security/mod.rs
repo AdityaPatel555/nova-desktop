@@ -1,0 +1,614 @@
+use std::collections::HashMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+#[cfg(windows)]
+use std::os::windows::fs::MetadataExt;
+
+#[cfg(windows)]
+const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+
+const SENSITIVE_FILENAMES: &[&str] = &[
+    ".env",
+    ".npmrc",
+    ".pypirc",
+    "id_rsa",
+    "id_ed25519",
+    "id_ecdsa",
+    "credentials.json",
+    "secrets.json",
+    "nova.key.dpapi",
+    "nova.db",
+];
+
+const SAFE_ENV_EXAMPLES: &[&str] = &[".env.example", ".env.sample", ".env.template"];
+
+const SENSITIVE_EXTENSIONS: &[&str] = &[
+    ".pem",
+    ".key",
+    ".dpapi",
+    ".pfx",
+    ".p12",
+    ".kdbx",
+    ".ovpn",
+    ".db",
+    ".sqlite",
+    ".sqlite3",
+    ".db-wal",
+    ".db-shm",
+    ".db-journal",
+];
+
+const FORBIDDEN_APPS: &[&str] = &[
+    "cmd",
+    "cmd.exe",
+    "powershell",
+    "powershell.exe",
+    "pwsh",
+    "pwsh.exe",
+    "bash",
+    "sh",
+    "zsh",
+    "wsl",
+    "wsl.exe",
+    "reg",
+    "reg.exe",
+    "regedit",
+    "regedit.exe",
+];
+
+const ALLOWED_APPS: &[&str] = &["notepad", "calc", "explorer"];
+const ALLOWED_TEST_PROFILES: &[&str] = &["pytest", "vitest", "cargo_test"];
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PendingApproval {
+    pub task_id: String,
+    pub invocation_id: String,
+    pub tool_name: String,
+    pub target_resource: String,
+    pub reason: String,
+    pub risk_level: String,
+    pub reversible: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BrokerDecision {
+    Allow {
+        reason: String,
+    },
+    RequireApproval {
+        reason: String,
+        target_resource: String,
+        reversible: bool,
+    },
+    Deny {
+        reason: String,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct RootsPersistence {
+    roots: Vec<String>,
+}
+
+pub struct PermissionBroker {
+    roots_file: PathBuf,
+    approved_roots: Mutex<Vec<PathBuf>>,
+    emergency_stop: Mutex<bool>,
+    pending_approvals: Mutex<HashMap<String, PendingApproval>>,
+}
+
+impl PermissionBroker {
+    pub fn load_default() -> Self {
+        let data_dir = std::env::var_os("NOVA_DATA_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                std::env::var_os("LOCALAPPDATA")
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| PathBuf::from("."))
+                    .join("NOVA")
+                    .join("data")
+            });
+        Self::new(data_dir.join("approved_roots.json"))
+    }
+
+    pub fn new(roots_file: PathBuf) -> Self {
+        let loaded = Self::read_roots_file(&roots_file);
+        Self {
+            roots_file,
+            approved_roots: Mutex::new(loaded),
+            emergency_stop: Mutex::new(false),
+            pending_approvals: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn read_roots_file(path: &Path) -> Vec<PathBuf> {
+        let Ok(raw) = fs::read_to_string(path) else {
+            return Vec::new();
+        };
+        let Ok(parsed) = serde_json::from_str::<RootsPersistence>(&raw) else {
+            return Vec::new();
+        };
+        parsed
+            .roots
+            .into_iter()
+            .filter_map(|r| canonicalize_existing_dir(Path::new(&r)).ok())
+            .collect()
+    }
+
+    fn save_roots_locked(&self, roots: &[PathBuf]) -> Result<(), String> {
+        if let Some(parent) = self.roots_file.parent() {
+            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        let payload = RootsPersistence {
+            roots: roots
+                .iter()
+                .map(|p| p.to_string_lossy().into_owned())
+                .collect(),
+        };
+        let json = serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())?;
+        fs::write(&self.roots_file, json).map_err(|e| e.to_string())
+    }
+
+    pub fn list_roots(&self) -> Vec<String> {
+        self.approved_roots
+            .lock()
+            .expect("roots lock poisoned")
+            .iter()
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect()
+    }
+
+    pub fn add_root(&self, raw_path: &str) -> Result<Vec<String>, String> {
+        validate_path_syntax(raw_path)?;
+        let canon = canonicalize_existing_dir(Path::new(raw_path.trim()))?;
+        let mut guard = self.approved_roots.lock().expect("roots lock poisoned");
+        if !guard.iter().any(|existing| existing == &canon) {
+            guard.push(canon);
+            self.save_roots_locked(&guard)?;
+        }
+        Ok(guard
+            .iter()
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect())
+    }
+
+    pub fn remove_root(&self, raw_path: &str) -> Result<Vec<String>, String> {
+        let target_norm =
+            fs::canonicalize(raw_path.trim()).unwrap_or_else(|_| PathBuf::from(raw_path.trim()));
+        let mut guard = self.approved_roots.lock().expect("roots lock poisoned");
+        guard.retain(|p| p != &target_norm && p.to_string_lossy() != raw_path.trim());
+        self.save_roots_locked(&guard)?;
+        Ok(guard
+            .iter()
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect())
+    }
+
+    pub fn is_emergency_stopped(&self) -> bool {
+        *self.emergency_stop.lock().expect("emergency lock poisoned")
+    }
+
+    pub fn set_emergency_stop(&self, active: bool) {
+        *self.emergency_stop.lock().expect("emergency lock poisoned") = active;
+        if active {
+            self.pending_approvals
+                .lock()
+                .expect("approvals lock poisoned")
+                .clear();
+        }
+    }
+
+    pub fn record_pending(&self, req: PendingApproval) {
+        self.pending_approvals
+            .lock()
+            .expect("approvals lock poisoned")
+            .insert(req.invocation_id.clone(), req);
+    }
+
+    pub fn take_pending(&self, invocation_id: &str) -> Option<PendingApproval> {
+        self.pending_approvals
+            .lock()
+            .expect("approvals lock poisoned")
+            .remove(invocation_id)
+    }
+
+    pub fn evaluate_authorization_request(&self, payload: &Value) -> BrokerDecision {
+        if self.is_emergency_stopped() {
+            return BrokerDecision::Deny {
+                reason: "Emergency stop is active in Rust PermissionBroker.".to_string(),
+            };
+        }
+
+        let Some(tool_name) = payload.get("tool_name").and_then(Value::as_str) else {
+            return BrokerDecision::Deny {
+                reason: "Missing tool_name in authorization request.".to_string(),
+            };
+        };
+        let category = payload
+            .get("category")
+            .and_then(Value::as_str)
+            .unwrap_or("sensitive");
+        let reversible = payload
+            .get("reversible")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let args = payload.get("sanitized_args").and_then(Value::as_object);
+        let target_resource = payload
+            .get("target_resource")
+            .and_then(Value::as_str)
+            .unwrap_or(tool_name)
+            .to_string();
+
+        // Allowlist known canonical tools only
+        let known_tool = matches!(
+            tool_name,
+            "workspace.list_files"
+                | "workspace.search_files"
+                | "workspace.get_file_metadata"
+                | "file.read"
+                | "file.create"
+                | "file.write"
+                | "file.rename"
+                | "git.status"
+                | "git.diff"
+                | "git.log"
+                | "project.detect"
+                | "project.run_tests"
+                | "system.get_stats"
+                | "system.get_processes"
+                | "system.open_application"
+        );
+        if !known_tool {
+            return BrokerDecision::Deny {
+                reason: format!("Tool '{tool_name}' is not authorized by host allowlist."),
+            };
+        }
+
+        if tool_name == "system.open_application" {
+            let app = args
+                .and_then(|m| m.get("app_name"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase();
+            if FORBIDDEN_APPS.contains(&app.as_str()) || !ALLOWED_APPS.contains(&app.as_str()) {
+                return BrokerDecision::Deny {
+                    reason: format!("Application '{app}' blocked by host allowlist."),
+                };
+            }
+        }
+
+        if tool_name == "project.run_tests" {
+            let profile = args
+                .and_then(|m| m.get("profile"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase();
+            if !ALLOWED_TEST_PROFILES.contains(&profile.as_str()) {
+                return BrokerDecision::Deny {
+                    reason: format!("Test profile '{profile}' blocked by host allowlist."),
+                };
+            }
+        }
+
+        // Enforce workspace boundary containment on Rust side for path tools
+        if tool_name.starts_with("workspace.")
+            || tool_name.starts_with("file.")
+            || tool_name.starts_with("git.")
+            || tool_name.starts_with("project.")
+        {
+            let roots = self
+                .approved_roots
+                .lock()
+                .expect("roots lock poisoned")
+                .clone();
+            if roots.is_empty() {
+                return BrokerDecision::Deny {
+                    reason: "Host PermissionBroker has no approved workspace roots configured."
+                        .to_string(),
+                };
+            }
+
+            if let Some(arg_map) = args {
+                for key in ["path", "source_path", "destination_path", "subpath"] {
+                    if let Some(raw_p) = arg_map.get(key).and_then(Value::as_str) {
+                        let allow_new = matches!(tool_name, "file.create" | "file.write")
+                            || key == "destination_path";
+                        if let Err(err) = verify_path_in_roots(raw_p, &roots, allow_new) {
+                            return BrokerDecision::Deny { reason: err };
+                        }
+                    }
+                }
+            }
+        }
+
+        if category == "execution"
+            || category == "sensitive"
+            || matches!(
+                tool_name,
+                "file.write" | "file.rename" | "project.run_tests" | "system.open_application"
+            )
+        {
+            return BrokerDecision::RequireApproval {
+                reason: format!("Host broker requires explicit user approval for '{tool_name}'."),
+                target_resource,
+                reversible,
+            };
+        }
+
+        BrokerDecision::Allow {
+            reason: "Approved by Rust host PermissionBroker.".to_string(),
+        }
+    }
+}
+
+fn has_reparse_or_symlink(path: &Path) -> bool {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+fn canonicalize_existing_dir(path: &Path) -> Result<PathBuf, String> {
+    if !path.exists() {
+        return Err(format!(
+            "Workspace root '{}' does not exist.",
+            path.display()
+        ));
+    }
+    if has_reparse_or_symlink(path) {
+        return Err(format!(
+            "Workspace root '{}' cannot be a symlink or junction.",
+            path.display()
+        ));
+    }
+    let canon = fs::canonicalize(path).map_err(|e| e.to_string())?;
+    if !canon.is_dir() {
+        return Err(format!(
+            "Workspace root '{}' is not a directory.",
+            path.display()
+        ));
+    }
+    Ok(canon)
+}
+
+fn validate_path_syntax(raw_path: &str) -> Result<(), String> {
+    if raw_path.trim().is_empty() || raw_path.contains('\0') {
+        return Err("Empty or NUL-containing path rejected.".to_string());
+    }
+    if raw_path.starts_with("\\\\") || raw_path.starts_with("//") {
+        return Err("UNC or Windows device paths are disallowed.".to_string());
+    }
+    if let Some(pos) = raw_path.find(':') {
+        let bytes = raw_path.as_bytes();
+        let valid_drive = pos == 1
+            && bytes[0].is_ascii_alphabetic()
+            && (bytes.get(2) == Some(&b'\\') || bytes.get(2) == Some(&b'/'));
+        if !valid_drive || raw_path[2..].contains(':') {
+            return Err("Alternate data stream or invalid drive syntax rejected.".to_string());
+        }
+    }
+    Ok(())
+}
+
+fn is_sensitive_path(path: &Path) -> bool {
+    let name = path
+        .file_name()
+        .map(|s| s.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    if SAFE_ENV_EXAMPLES.contains(&name.as_str()) {
+        return false;
+    }
+    if SENSITIVE_FILENAMES.contains(&name.as_str()) || name.starts_with(".env.") {
+        return true;
+    }
+    if SENSITIVE_EXTENSIONS.iter().any(|ext| name.ends_with(ext)) {
+        return true;
+    }
+    path.components()
+        .any(|c| c.as_os_str().to_string_lossy().eq_ignore_ascii_case(".git"))
+}
+
+fn verify_path_in_roots(
+    raw_path: &str,
+    roots: &[PathBuf],
+    allow_new: bool,
+) -> Result<PathBuf, String> {
+    validate_path_syntax(raw_path)?;
+    let input = Path::new(raw_path);
+    let candidates: Vec<PathBuf> = if input.is_absolute() {
+        vec![input.to_path_buf()]
+    } else {
+        roots.iter().map(|r| r.join(input)).collect()
+    };
+
+    for cand in candidates {
+        // Check raw components below any matching root for reparse points / junctions first
+        for root in roots {
+            if cand.starts_with(root) {
+                if let Ok(rel) = cand.strip_prefix(root) {
+                    let mut cur = root.clone();
+                    for comp in rel.components() {
+                        cur.push(comp.as_os_str());
+                        if has_reparse_or_symlink(&cur) {
+                            return Err(format!(
+                                "Refusing path traversing symlink or junction at '{}'.",
+                                cur.display()
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        // Resolve the deepest existing ancestor to handle nonexistent leaf targets cleanly.
+        let mut probe = cand.clone();
+        while !probe.exists() {
+            if has_reparse_or_symlink(&probe) {
+                return Err(format!(
+                    "Symlink/junction rejected at '{}'.",
+                    probe.display()
+                ));
+            }
+            if !probe.pop() {
+                break;
+            }
+        }
+        if !probe.exists() {
+            continue;
+        }
+        if !allow_new && !cand.exists() {
+            // Still verify ancestor inside root if read target doesn't exist
+        }
+        let Ok(canon_ancestor) = fs::canonicalize(&probe) else {
+            continue;
+        };
+        for root in roots {
+            if canon_ancestor.starts_with(root) {
+                // Walk intermediate components between root and existing probe for reparse points
+                if let Ok(rel) = canon_ancestor.strip_prefix(root) {
+                    let mut cur = root.clone();
+                    for comp in rel.components() {
+                        cur.push(comp.as_os_str());
+                        if has_reparse_or_symlink(&cur) {
+                            return Err(format!(
+                                "Refusing path through symlink/junction at '{}'.",
+                                cur.display()
+                            ));
+                        }
+                    }
+                }
+                let full_check = if cand.exists() {
+                    if has_reparse_or_symlink(&cand) {
+                        return Err(format!(
+                            "Target '{}' is a symlink or junction.",
+                            cand.display()
+                        ));
+                    }
+                    fs::canonicalize(&cand).map_err(|e| e.to_string())?
+                } else {
+                    let tail = cand.strip_prefix(&probe).unwrap_or_else(|_| Path::new(""));
+                    if tail
+                        .components()
+                        .any(|c| matches!(c, std::path::Component::ParentDir))
+                    {
+                        return Err(
+                            "Relative '..' escape on nonexistent leaf rejected.".to_string()
+                        );
+                    }
+                    canon_ancestor.join(tail)
+                };
+                if is_sensitive_path(&full_check) {
+                    return Err(format!(
+                        "Access to sensitive file '{}' denied by Rust host broker.",
+                        full_check.display()
+                    ));
+                }
+                return Ok(full_check);
+            }
+        }
+    }
+
+    Err(format!(
+        "Path '{raw_path}' escapes approved workspace boundaries."
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn broker_enforces_workspace_boundaries_allowlists_and_emergency_stop() {
+        let tmp = std::env::temp_dir().join(format!("nova_sec_test_{}", uuid::Uuid::new_v4()));
+        let root_dir = tmp.join("workspace");
+        fs::create_dir_all(&root_dir).expect("create root");
+        let readme = root_dir.join("README.md");
+        fs::write(&readme, "# NOVA").expect("write readme");
+        let secret_env = root_dir.join(".env");
+        fs::write(&secret_env, "SECRET=1").expect("write .env");
+
+        let broker = PermissionBroker::new(tmp.join("approved_roots.json"));
+        broker
+            .add_root(&root_dir.to_string_lossy())
+            .expect("should add root");
+
+        // Allowed read inside workspace
+        let allow_res = broker.evaluate_authorization_request(&json!({
+            "tool_name": "file.read",
+            "category": "read_only",
+            "reversible": true,
+            "target_resource": "README.md",
+            "sanitized_args": { "path": "README.md" }
+        }));
+        assert!(matches!(allow_res, BrokerDecision::Allow { .. }));
+
+        // Sensitive .env read denied
+        let env_res = broker.evaluate_authorization_request(&json!({
+            "tool_name": "file.read",
+            "category": "read_only",
+            "reversible": true,
+            "target_resource": ".env",
+            "sanitized_args": { "path": ".env" }
+        }));
+        assert!(matches!(env_res, BrokerDecision::Deny { .. }));
+
+        // Traversal outside workspace denied
+        let trav_res = broker.evaluate_authorization_request(&json!({
+            "tool_name": "file.read",
+            "category": "read_only",
+            "reversible": true,
+            "target_resource": "../outside.txt",
+            "sanitized_args": { "path": "..\\..\\Windows\\System32\\drivers\\etc\\hosts" }
+        }));
+        assert!(matches!(trav_res, BrokerDecision::Deny { .. }));
+
+        // Shell execution always denied
+        let shell_res = broker.evaluate_authorization_request(&json!({
+            "tool_name": "system.open_application",
+            "category": "execution",
+            "reversible": false,
+            "target_resource": "powershell",
+            "sanitized_args": { "app_name": "powershell" }
+        }));
+        assert!(matches!(shell_res, BrokerDecision::Deny { .. }));
+
+        // Write requires explicit user approval
+        let write_res = broker.evaluate_authorization_request(&json!({
+            "tool_name": "file.write",
+            "category": "reversible_write",
+            "reversible": true,
+            "target_resource": "README.md",
+            "sanitized_args": { "path": "README.md" }
+        }));
+        assert!(matches!(write_res, BrokerDecision::RequireApproval { .. }));
+
+        // Emergency stop denies everything
+        broker.set_emergency_stop(true);
+        let stopped_res = broker.evaluate_authorization_request(&json!({
+            "tool_name": "system.get_stats",
+            "category": "read_only",
+            "reversible": true,
+            "target_resource": "system.get_stats",
+            "sanitized_args": {}
+        }));
+        assert!(matches!(stopped_res, BrokerDecision::Deny { .. }));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+}

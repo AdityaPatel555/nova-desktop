@@ -4,6 +4,7 @@ pub mod ipc;
 pub mod lifecycle;
 pub mod platform;
 pub mod process_manager;
+pub mod security;
 
 use std::sync::Arc;
 
