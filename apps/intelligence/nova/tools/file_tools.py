@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import codecs
 import ctypes
 import ctypes.wintypes
 import hashlib
@@ -27,6 +28,8 @@ from nova.tools.registry import ToolDefinition, ToolExecutionContext
 
 MAX_WRITE_BYTES = 262_144
 MAX_BACKUP_READ_BYTES = 16 * 1024 * 1024
+MAX_STREAM_READ_BYTES = 16 * 1024 * 1024
+_READ_CHUNK_SIZE = 65_536
 _TEMP_CREATE_ATTEMPTS = 8
 
 _WIN_GENERIC_READ = 0x80000000
@@ -420,37 +423,157 @@ class FileRenameOutput(BaseModel):
     verified: bool
 
 
+def _slice_utf8_clean(encoded: bytes, max_bytes: int) -> str:
+    """Slice UTF-8 bytes without splitting a multibyte codepoint at max_bytes."""
+    if len(encoded) <= max_bytes:
+        return encoded.decode("utf-8", errors="replace")
+    cut = max(0, max_bytes)
+    while cut > 0 and (encoded[cut] & 0xC0) == 0x80:
+        cut -= 1
+    return encoded[:cut].decode("utf-8", errors="replace")
+
+
+def hash_regular_file_sha256(
+    path: Path,
+    *,
+    approved_roots: tuple[Path, ...] | None = None,
+    max_bytes: int = MAX_STREAM_READ_BYTES,
+) -> str:
+    """Stream-hash a regular file via an explicit no-reparse handle without loading it into memory."""
+    fd, _ = _open_existing_regular_file_fd(path, approved_roots=approved_roots)
+    hasher = hashlib.sha256()
+    total = 0
+    try:
+        while True:
+            chunk = os.read(fd, _READ_CHUNK_SIZE)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_bytes:
+                raise ValueError(f"File '{path.name}' exceeds maximum stream size ({max_bytes} bytes).")
+            hasher.update(chunk)
+    finally:
+        os.close(fd)
+    return hasher.hexdigest()
+
+
 def file_read_handler(args: FileReadInput, ctx: ToolExecutionContext) -> FileReadOutput:
     resolved = resolve_safe_workspace_path(
         args.path, ctx.approved_roots, allow_nonexistent_leaf=False, allow_root_directory=False
     )
-    if not resolved.exists() or not resolved.is_file():
-        raise FileNotFoundError(f"File '{args.path}' does not exist.")
-    raw = resolved.read_bytes()
-    if b"\x00" in raw[:8192]:
-        raise ValueError(f"Refusing binary file read for '{resolved.name}'.")
+    fd, verified_path = _open_existing_regular_file_fd(resolved, approved_roots=ctx.approved_roots)
 
-    full_hash = hashlib.sha256(raw).hexdigest()
-    all_lines = raw.decode("utf-8", errors="replace").splitlines()
-    total_lines = len(all_lines)
+    hasher = hashlib.sha256()
+    decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+    total_read = 0
+    header_checked = False
+    pending_text = ""
+    total_lines = 0
+    selected_lines: list[str] = []
+    selected_bytes = 0
+    selection_capped = False
+    last_line = ""
+    collect_budget = args.max_bytes + 4096
+
+    def _consume_line(line: str) -> None:
+        nonlocal total_lines, selected_bytes, selection_capped, last_line
+        total_lines += 1
+        last_line = line if len(line) <= collect_budget else line[:collect_budget]
+        if args.start_line <= total_lines <= args.end_line and not selection_capped:
+            selected_lines.append(line)
+            selected_bytes += len(line.encode("utf-8", errors="replace")) + 1
+            if selected_bytes > collect_budget:
+                selection_capped = True
+
+    def _drain_lines(final: bool = False) -> None:
+        nonlocal pending_text
+        idx = 0
+        n = len(pending_text)
+        line_start = 0
+        while idx < n:
+            ch = pending_text[idx]
+            if ch == "\n":
+                _consume_line(pending_text[line_start:idx])
+                idx += 1
+                line_start = idx
+            elif ch == "\r":
+                if idx + 1 < n:
+                    _consume_line(pending_text[line_start:idx])
+                    if pending_text[idx + 1] == "\n":
+                        idx += 2
+                    else:
+                        idx += 1
+                    line_start = idx
+                elif final:
+                    _consume_line(pending_text[line_start:idx])
+                    idx += 1
+                    line_start = idx
+                else:
+                    # Wait for next chunk in case \r is part of CRLF
+                    break
+            else:
+                idx += 1
+        pending_text = pending_text[line_start:]
+        if final and pending_text:
+            _consume_line(pending_text)
+            pending_text = ""
+
+    try:
+        st = os.fstat(fd)
+        if st.st_size > MAX_STREAM_READ_BYTES:
+            raise ValueError(
+                f"File '{verified_path.name}' ({st.st_size} bytes) exceeds maximum allowed read limit ({MAX_STREAM_READ_BYTES} bytes)."
+            )
+
+        while True:
+            chunk = os.read(fd, _READ_CHUNK_SIZE)
+            if not chunk:
+                break
+            if not header_checked:
+                scan = chunk[: max(0, 8192 - total_read)]
+                if b"\x00" in scan:
+                    raise ValueError(f"Refusing binary file read for '{verified_path.name}'.")
+                if total_read + len(chunk) >= 8192:
+                    header_checked = True
+            total_read += len(chunk)
+            if total_read > MAX_STREAM_READ_BYTES:
+                raise ValueError(
+                    f"File '{verified_path.name}' grew beyond maximum allowed read limit ({MAX_STREAM_READ_BYTES} bytes)."
+                )
+            hasher.update(chunk)
+            pending_text += decoder.decode(chunk, final=False)
+            _drain_lines(final=False)
+
+        pending_text += decoder.decode(b"", final=True)
+        _drain_lines(final=True)
+    finally:
+        os.close(fd)
+
+    full_hash = hasher.hexdigest()
     start = min(args.start_line, max(1, total_lines))
     end = min(max(start, args.end_line), total_lines)
-    selected = all_lines[start - 1 : end] if total_lines > 0 else []
+    if total_lines == 0:
+        selected_lines = []
+    elif args.start_line > total_lines and not selected_lines:
+        selected_lines = [last_line]
 
-    joined = "\n".join(selected)
+    joined = "\n".join(selected_lines)
     encoded = joined.encode("utf-8")
-    truncated = end < total_lines or len(encoded) > args.max_bytes
-    if len(encoded) > args.max_bytes:
-        joined = encoded[: args.max_bytes].decode("utf-8", errors="ignore") + "\n... [truncated]"
+    byte_truncated = len(encoded) > args.max_bytes
+    if byte_truncated:
+        suffix = "\n... [truncated]"
+        keep_limit = max(0, args.max_bytes - len(suffix.encode("utf-8")))
+        joined = _slice_utf8_clean(encoded, keep_limit) + suffix
 
+    truncated = (end < total_lines) or byte_truncated
     return FileReadOutput(
-        path=str(resolved),
+        path=str(verified_path),
         start_line=start,
         end_line=end,
         total_lines=total_lines,
         truncated=truncated,
         sha256=full_hash,
-        content=fence_untrusted_content(resolved.name, joined),
+        content=fence_untrusted_content(verified_path.name, joined),
     )
 
 

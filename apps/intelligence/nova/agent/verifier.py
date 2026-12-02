@@ -2,12 +2,12 @@
 
 from __future__ import annotations
 
-import hashlib
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 from nova.security.policy import WorkspaceBoundaryError, resolve_safe_workspace_path
+from nova.tools.file_tools import hash_regular_file_sha256
 
 
 @dataclass(frozen=True)
@@ -58,7 +58,7 @@ def verify_task_execution(
                 resolved = resolve_safe_workspace_path(
                     target, approved_roots, allow_nonexistent_leaf=False, allow_root_directory=False
                 )
-                actual_sha = hashlib.sha256(resolved.read_bytes()).hexdigest()
+                actual_sha = hash_regular_file_sha256(resolved, approved_roots=approved_roots)
                 if expected_sha and actual_sha != expected_sha:
                     issues.append(f"Post-write verification mismatch for '{resolved.name}'.")
                 else:
