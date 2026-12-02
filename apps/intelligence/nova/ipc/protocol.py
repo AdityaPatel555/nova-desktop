@@ -1,16 +1,20 @@
-"""Pydantic IPC v1.0 message envelopes and method contracts."""
+"""Pydantic IPC v1.1 message envelopes and method contracts."""
 
 from __future__ import annotations
 
 import re
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-PROTOCOL_VERSION = "1.0"
+PROTOCOL_VERSION = "1.1"
 PROTOCOL_MAJOR = 1
 MAX_MESSAGE_BYTES = 1_048_576  # 1 MiB per NDJSON message line
 VERSION_RE = re.compile(r"^([0-9]+)\.([0-9]+)$")
+DEFAULT_SYSTEM_PROMPT = (
+    "You are NOVA, a calm, accurate local-first desktop AI assistant. "
+    "Answer clearly and concisely. Do not claim to have executed desktop tools or external actions."
+)
 
 
 class ErrorCode:
@@ -23,6 +27,15 @@ class ErrorCode:
     INTERNAL_ERROR = "INTERNAL_ERROR"
     SHUTTING_DOWN = "SHUTTING_DOWN"
     CANCELLED = "CANCELLED"
+    OLLAMA_UNREACHABLE = "OLLAMA_UNREACHABLE"
+    MODEL_NOT_FOUND = "MODEL_NOT_FOUND"
+    GENERATION_TIMEOUT = "GENERATION_TIMEOUT"
+    STREAM_INTERRUPTED = "STREAM_INTERRUPTED"
+    OLLAMA_MALFORMED_RESPONSE = "OLLAMA_MALFORMED_RESPONSE"
+    CONVERSATION_NOT_FOUND = "CONVERSATION_NOT_FOUND"
+    CONVERSATION_BUSY = "CONVERSATION_BUSY"
+    DATABASE_UNAVAILABLE = "DATABASE_UNAVAILABLE"
+    ENCRYPTION_KEY_ERROR = "ENCRYPTION_KEY_ERROR"
 
 
 class StrictModel(BaseModel):
@@ -115,3 +128,121 @@ class ShutdownParams(StrictModel):
 class ShutdownResult(BaseModel):
     accepted: bool
     reason: str
+
+
+# --- M2 Conversation, Storage & Model Settings Models ---
+
+
+class ConversationSummary(BaseModel):
+    id: str
+    title: str
+    created_at: str
+    updated_at: str
+    model: str
+    provider: str
+    thinking_enabled: bool
+    message_count: int = 0
+
+
+class ConversationDetail(ConversationSummary):
+    pass
+
+
+class MessageRecord(BaseModel):
+    id: str
+    conversation_id: str
+    role: Literal["system", "user", "assistant"]
+    content: str
+    created_at: str
+    status: Literal["streaming", "completed", "cancelled", "failed", "incomplete"]
+    prompt_tokens: int | None = None
+    completion_tokens: int | None = None
+    total_duration_ms: float | None = None
+    model: str | None = None
+    error_message: str | None = None
+
+
+class ModelSettings(BaseModel):
+    provider: Literal["ollama"] = "ollama"
+    model: str = Field(default="qwen3.5:9b", min_length=1, max_length=128)
+    host: str = Field(default="http://localhost:11434", min_length=1, max_length=256)
+    context_length: int = Field(default=4096, ge=512, le=32768)
+    keep_alive: str = Field(default="2m", min_length=1, max_length=32)
+    temperature: float = Field(default=0.7, ge=0.0, le=2.0)
+    thinking_enabled: bool = False
+    system_prompt: str = Field(default=DEFAULT_SYSTEM_PROMPT, max_length=8192)
+
+    @field_validator("host")
+    @classmethod
+    def validate_host(cls, value: str) -> str:
+        clean = value.strip().rstrip("/")
+        if not (clean.startswith("http://") or clean.startswith("https://")):
+            raise ValueError("Ollama host must start with http:// or https://")
+        return clean
+
+
+class ModelInspection(BaseModel):
+    model: str
+    family: str | None = None
+    parameter_size: str | None = None
+    quantization_level: str | None = None
+    capabilities: list[str] = Field(default_factory=list)
+    declared_context_length: int | None = None
+    license_hint: str | None = None
+
+
+class ConversationListParams(StrictModel):
+    limit: int = Field(default=100, ge=1, le=500)
+    search: str | None = Field(default=None, max_length=256)
+
+
+class ConversationCreateParams(StrictModel):
+    title: str | None = Field(default=None, max_length=200)
+    model: str | None = Field(default=None, min_length=1, max_length=128)
+    thinking_enabled: bool | None = None
+
+
+class ConversationGetParams(StrictModel):
+    conversation_id: str = Field(min_length=1, max_length=128)
+
+
+class ConversationRenameParams(StrictModel):
+    conversation_id: str = Field(min_length=1, max_length=128)
+    title: str = Field(min_length=1, max_length=200)
+
+
+class ConversationDeleteParams(StrictModel):
+    conversation_id: str = Field(min_length=1, max_length=128)
+
+
+class ConversationSubmitParams(StrictModel):
+    conversation_id: str | None = Field(default=None, min_length=1, max_length=128)
+    content: str = Field(min_length=1, max_length=65536)
+    thinking_enabled: bool | None = None
+    session_id: str | None = Field(default=None, min_length=1, max_length=128)
+
+    @field_validator("content")
+    @classmethod
+    def validate_non_whitespace_content(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("Message content cannot be blank.")
+        return value
+
+
+class ConversationCancelParams(StrictModel):
+    session_id: str | None = Field(default=None, min_length=1, max_length=128)
+    conversation_id: str | None = Field(default=None, min_length=1, max_length=128)
+
+
+class SettingsUpdateParams(StrictModel):
+    model: str | None = Field(default=None, min_length=1, max_length=128)
+    host: str | None = Field(default=None, min_length=1, max_length=256)
+    context_length: int | None = Field(default=None, ge=512, le=32768)
+    keep_alive: str | None = Field(default=None, min_length=1, max_length=32)
+    temperature: float | None = Field(default=None, ge=0.0, le=2.0)
+    thinking_enabled: bool | None = None
+    system_prompt: str | None = Field(default=None, max_length=8192)
+
+
+class ModelsInspectParams(StrictModel):
+    model: str | None = Field(default=None, min_length=1, max_length=128)

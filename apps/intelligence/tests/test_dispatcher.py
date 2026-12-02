@@ -36,7 +36,7 @@ def test_handshake_succeeds() -> None:
     )
     assert isinstance(res, ResponseEnvelope)
     assert res.id == "req_hs"
-    assert res.result["protocol_version"] == "1.0"
+    assert res.result["protocol_version"] == "1.1"
     assert "agent.echo" in res.result["methods"]
 
 

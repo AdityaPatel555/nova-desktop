@@ -26,7 +26,7 @@ def test_server_loop_handles_ready_echo_malformed_oversized_and_shutdown() -> No
     output_lines = [json.loads(line) for line in stdout.getvalue().decode("utf-8").splitlines() if line.strip()]
     assert output_lines[0]["event"] == "service.ready"
     assert output_lines[1]["id"] == "r1"
-    assert output_lines[1]["result"]["protocol_version"] == "1.0"
+    assert output_lines[1]["result"]["protocol_version"] == "1.1"
     assert output_lines[2]["id"] is None
     assert output_lines[2]["error"]["code"] == "PARSE_ERROR"
     assert output_lines[3]["event"] == "agent.event"
