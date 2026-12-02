@@ -2,7 +2,7 @@
 
 NOVA is an open-source (Apache 2.0), local-first AI desktop operator for Windows 11 built with **Tauri 2 + Rust + React/TypeScript**, a supervised **Python 3.13** intelligence service, and **Ollama (`qwen3.5:9b`)**.
 
-> **Current Status:** Milestone 3 (M3 — Autonomous Agent & Tool Execution Engine) complete on `feat/m3-agent-execution` on top of published M0–M2 history (`main`).  
+> **Current Status:** Milestone 4 (M4 — Voice Interaction & Local Speech Engine) complete on `feat/m4-voice-interaction` on top of M0–M3 (`feat/m3-agent-execution` PR #1).  
 > Planning and validation documents in `docs/planning/` and `docs/validation/` are preserved verbatim as the source of truth.
 
 ## Repository Structure
@@ -11,11 +11,11 @@ NOVA is an open-source (Apache 2.0), local-first AI desktop operator for Windows
 D:\dev\nova/
 ├── apps/
 │   ├── desktop/                    # Tauri 2 + React + TypeScript desktop app
-│   │   ├── src/                    # Dark UI, Floating Orb, Compact Panel, Chat (GFM), Tasks & Approvals, Settings
-│   │   └── src-tauri/              # Rust host, process supervisor, PermissionBroker, IPC v1.1, tray, shortcut, Job Object
+│   │   ├── src/                    # Dark UI, Floating Orb (M4 live states), Compact Voice Panel, Chat (GFM), Tasks & Approvals, Settings
+│   │   └── src-tauri/              # Rust host, process supervisor, PermissionBroker, IPC v1.1 + voice commands, tray, shortcut, Job Object
 │   └── intelligence/               # Python 3.13.14 intelligence service (dedicated .venv)
-│       ├── nova/                   # app, ipc, models (Ollama), chat, agent, tools (15 typed tools), security, storage
-│       └── tests/                  # Pytest unit, security/junction, SQLCipher v2 ledger & live qwen3.5:9b agent tests
+│       ├── nova/                   # app, ipc, models (Ollama), chat, agent, tools (15 typed tools), voice (STT/TTS/wake-word), security, storage
+│       └── tests/                  # Pytest unit, security/junction, SQLCipher v3, audio/STT/TTS, and live qwen3.5:9b tests
 ├── packages/
 │   └── contracts/                  # IPC v1.1 protocol spec, JSON Schemas (v1.0 + M2 + M3), NDJSON examples
 ├── docs/
@@ -26,7 +26,8 @@ D:\dev\nova/
 │   ├── validation/                 # M0.1, M0.2, M0.3 validation reports
 │   ├── M1_IMPLEMENTATION_REPORT.md # M1 completion pointer
 │   ├── M2_IMPLEMENTATION_REPORT.md # M2 completion evidence
-│   └── M3_IMPLEMENTATION_REPORT.md # M3 autonomous agent report, benchmarks, and verification
+│   ├── M3_IMPLEMENTATION_REPORT.md # M3 autonomous agent report, benchmarks, and verification
+│   └── M4_IMPLEMENTATION_REPORT.md # M4 local voice engine benchmarks, privacy controls, and hardware validation
 ├── scripts/                        # dev.ps1 launcher and M0.2 test-qwen-tool-roundtrip.ps1
 ├── .env.example                    # Non-secret environment configuration template
 ├── LICENSE                         # Apache License 2.0
@@ -84,7 +85,8 @@ D:\dev\nova\apps\desktop\src-tauri\target\release\nova_desktop.exe
 - **M1 Methods:** `system.handshake`, `system.health` (alias `service.health`), `agent.echo`, `system.shutdown` (alias `service.shutdown`).
 - **M2 Methods:** `conversation.{list,create,get,rename,delete,submit,cancel}`, `settings.{get,update}`, `models.inspect`.
 - **M3 Methods:** `agent.{submit,cancel,get,list,authorize,emergency_stop}`, `tools.list`, `workspace.{sync_roots,get_roots}`.
-- **Events:** `service.{ready,health_changed,shutting_down}`, `agent.event`, `conversation.{started,delta,completed,cancelled,failed}`, `task.{created,plan_ready,progress,awaiting_approval,completed,failed,cancelled}`, `agent.{authorization_requested,permission_denied,emergency_stopped}`.
+- **M4 Methods:** `voice.{devices.list,input.configure,output.configure,recording.start,recording.stop,recording.cancel,transcription.cancel,speech.speak,speech.stop,wake_word.configure,status.get,audio.test}`.
+- **Events:** `service.{ready,health_changed,shutting_down}`, `agent.event`, `conversation.{started,delta,completed,cancelled,failed}`, `task.{created,plan_ready,progress,awaiting_approval,completed,failed,cancelled}`, `agent.{authorization_requested,permission_denied,emergency_stopped}`, `voice.{state.changed,devices.updated,transcript.partial,transcript.final,speech.started,speech.chunk,speech.completed,speech.cancelled,conversation.updated,error}`.
 - See `packages/contracts/PROTOCOL.md` and `packages/contracts/json-schema/` for full schemas.
 
 ## Encrypted Persistence & Permission Authority
@@ -131,8 +133,8 @@ cargo clippy --all-targets -- -D warnings
 cargo test -- --nocapture
 ```
 
-## Known Limitations & M4 Dependencies
+## Known Limitations & Next Milestone Scope
 
-- **M3 Scope:** Live Orb states cover `idle`, `thinking` (including approval waits), `working` (active tool execution), and `error`; `listening` and `speaking` remain labeled as future M4 voice capabilities. Memory and Skills dashboard tabs remain scoped for M5 and M6.
+- **M4 Scope & Wake-Word Availability:** Local CPU INT8 STT (`faster-whisper small.en`/`base.en`/`tiny.en`) and local CPU ONNX TTS (`kokoro-v1.0.int8.onnx`) run offline via `%LOCALAPPDATA%\NOVA\models\`. Microphone access starts disabled by default (`microphone_enabled=false`) and no raw audio is persisted or sent over IPC. `"Hey NOVA"` wake-word listening remains unavailable until a verified open-source `"Hey NOVA"` ONNX model is trained or configured by the user. Memory and Skills dashboard tabs remain scoped for M5 and M6.
 - **Dev venv execution:** Python runs via `.venv`; packaged sidecar bundling and production installers are deferred to M8.
-- **M4 Readiness:** M4 will integrate local wake-word (`openWakeWord`), STT (`faster-whisper`), and TTS (`Kokoro`) pipelines on top of NOVA's M3 autonomous agent core.
+- **M5 Readiness:** M5 will implement persistent encrypted memory and inspectable Context Capsules in SQLCipher (`nova.db`).
