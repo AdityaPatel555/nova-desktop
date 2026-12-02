@@ -96,6 +96,130 @@ MIGRATIONS: list[tuple[int, str, list[str]]] = [
             """,
         ],
     ),
+    (
+        2,
+        "002_m3_agent_ledger",
+        [
+            """
+            CREATE TABLE IF NOT EXISTS tasks (
+                id TEXT PRIMARY KEY,
+                conversation_id TEXT REFERENCES conversations(id) ON DELETE SET NULL,
+                objective TEXT NOT NULL,
+                status TEXT NOT NULL CHECK(status IN (
+                    'queued', 'planning', 'awaiting_approval', 'executing',
+                    'verifying', 'completed', 'failed', 'cancelled'
+                )),
+                plan_json TEXT NOT NULL DEFAULT '[]',
+                plan_rationale TEXT,
+                model TEXT NOT NULL,
+                provider TEXT NOT NULL,
+                max_steps INTEGER NOT NULL,
+                max_tool_calls INTEGER NOT NULL,
+                max_runtime_sec REAL NOT NULL,
+                step_count INTEGER NOT NULL DEFAULT 0,
+                tool_call_count INTEGER NOT NULL DEFAULT 0,
+                approval_required_count INTEGER NOT NULL DEFAULT 0,
+                started_at TEXT NOT NULL,
+                completed_at TEXT,
+                updated_at TEXT NOT NULL,
+                summary TEXT,
+                verification_status TEXT,
+                verification_summary TEXT,
+                error_code TEXT,
+                error_message TEXT
+            );
+            """,
+            """
+            CREATE INDEX IF NOT EXISTS idx_tasks_started_at
+            ON tasks(started_at DESC);
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS task_steps (
+                id TEXT PRIMARY KEY,
+                task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+                step_index INTEGER NOT NULL,
+                title TEXT NOT NULL,
+                status TEXT NOT NULL CHECK(status IN (
+                    'pending', 'in_progress', 'awaiting_approval',
+                    'completed', 'failed', 'cancelled', 'skipped'
+                )),
+                detail TEXT,
+                started_at TEXT,
+                completed_at TEXT
+            );
+            """,
+            """
+            CREATE INDEX IF NOT EXISTS idx_task_steps_task
+            ON task_steps(task_id, step_index);
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS tool_invocations (
+                id TEXT PRIMARY KEY,
+                task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+                step_index INTEGER NOT NULL,
+                tool_name TEXT NOT NULL,
+                sanitized_args_json TEXT NOT NULL,
+                category TEXT NOT NULL,
+                risk_level TEXT NOT NULL,
+                reversible INTEGER NOT NULL,
+                permission_decision TEXT NOT NULL CHECK(permission_decision IN (
+                    'allow', 'deny', 'approved_by_user', 'rejected_by_user', 'pending'
+                )),
+                decision_reason TEXT,
+                approved_by TEXT,
+                status TEXT NOT NULL CHECK(status IN (
+                    'pending', 'awaiting_approval', 'running',
+                    'completed', 'denied', 'failed', 'cancelled'
+                )),
+                result_summary TEXT,
+                output_hash TEXT,
+                error_code TEXT,
+                error_message TEXT,
+                started_at TEXT,
+                completed_at TEXT,
+                duration_ms REAL
+            );
+            """,
+            """
+            CREATE INDEX IF NOT EXISTS idx_tool_invocations_task
+            ON tool_invocations(task_id, step_index, started_at);
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS approval_requests (
+                id TEXT PRIMARY KEY,
+                task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+                invocation_id TEXT NOT NULL REFERENCES tool_invocations(id) ON DELETE CASCADE,
+                tool_name TEXT NOT NULL,
+                target_resource TEXT NOT NULL,
+                reason TEXT NOT NULL,
+                risk_level TEXT NOT NULL,
+                reversible INTEGER NOT NULL,
+                status TEXT NOT NULL CHECK(status IN ('pending', 'approved', 'rejected', 'cancelled')),
+                decided_by TEXT,
+                created_at TEXT NOT NULL,
+                decided_at TEXT
+            );
+            """,
+            """
+            CREATE INDEX IF NOT EXISTS idx_approval_requests_task
+            ON approval_requests(task_id, created_at);
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS audit_events (
+                id TEXT PRIMARY KEY,
+                task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+                event_type TEXT NOT NULL,
+                actor TEXT NOT NULL,
+                summary TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+            """,
+            """
+            CREATE INDEX IF NOT EXISTS idx_audit_events_task
+            ON audit_events(task_id, created_at);
+            """,
+        ],
+    ),
 ]
 
 
