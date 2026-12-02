@@ -220,6 +220,28 @@ impl PermissionBroker {
             .remove(invocation_id)
     }
 
+    pub fn take_pending_for_task(
+        &self,
+        invocation_id: &str,
+        task_id: &str,
+    ) -> Result<PendingApproval, String> {
+        let mut guard = self
+            .pending_approvals
+            .lock()
+            .expect("approvals lock poisoned");
+        let Some(existing) = guard.get(invocation_id) else {
+            return Err(format!(
+                "No pending host approval found for invocation '{invocation_id}'."
+            ));
+        };
+        if existing.task_id != task_id {
+            return Err("Approval invocation does not match target task.".to_string());
+        }
+        Ok(guard
+            .remove(invocation_id)
+            .expect("verified key must exist"))
+    }
+
     pub fn clear_task_pending(&self, task_id: &str) {
         self.pending_approvals
             .lock()
@@ -753,7 +775,11 @@ mod tests {
         });
         broker.clear_task_pending("t1");
         assert!(broker.take_pending("inv_t1").is_none());
-        assert!(broker.take_pending("inv_t2").is_some());
+        // Wrong task_id must NOT destroy inv_t2 pending approval
+        assert!(broker
+            .take_pending_for_task("inv_t2", "wrong_task")
+            .is_err());
+        assert!(broker.take_pending_for_task("inv_t2", "t2").is_ok());
         assert!(broker.take_pending("inv_t2").is_none());
 
         let _ = fs::remove_dir_all(&tmp);

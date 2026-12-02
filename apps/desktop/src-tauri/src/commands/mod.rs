@@ -517,23 +517,22 @@ pub async fn resolve_task_approval(
         });
     }
 
-    let pending = state
+    state
         .supervisor
         .broker()
-        .take_pending(&invocation_id)
-        .ok_or_else(|| CommandError {
-            code: "APPROVAL_NOT_FOUND".to_string(),
-            message: format!("No pending host approval found for invocation '{invocation_id}'."),
-            retryable: false,
+        .take_pending_for_task(&invocation_id, &task_id)
+        .map_err(|msg| {
+            let code = if msg.contains("does not match target task") {
+                "INVALID_PARAMS"
+            } else {
+                "APPROVAL_NOT_FOUND"
+            };
+            CommandError {
+                code: code.to_string(),
+                message: msg,
+                retryable: false,
+            }
         })?;
-
-    if pending.task_id != task_id {
-        return Err(CommandError {
-            code: "INVALID_PARAMS".to_string(),
-            message: "Approval invocation does not match target task.".to_string(),
-            retryable: false,
-        });
-    }
 
     state
         .supervisor

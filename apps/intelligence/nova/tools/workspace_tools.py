@@ -17,6 +17,7 @@ from nova.security.policy import (
     redact_secrets,
     resolve_safe_workspace_path,
 )
+from nova.tools.file_tools import _open_existing_regular_file_fd, _read_fd_bounded
 from nova.tools.registry import ToolDefinition, ToolExecutionContext
 
 SKIP_DIRS = frozenset({".git", "node_modules", ".venv", "venv", "target", "__pycache__", "dist"})
@@ -204,8 +205,12 @@ def search_files_handler(args: SearchFilesInput, ctx: ToolExecutionContext) -> S
             try:
                 if fpath.stat().st_size > 262_144:
                     continue
-                raw = fpath.read_bytes()
-            except OSError:
+                fd, _ = _open_existing_regular_file_fd(fpath, approved_roots=ctx.approved_roots)
+                try:
+                    raw = _read_fd_bounded(fd, 262_144)
+                finally:
+                    os.close(fd)
+            except (OSError, ValueError, WorkspaceBoundaryError):
                 continue
             if b"\x00" in raw[:4096]:
                 continue
@@ -238,7 +243,11 @@ def get_file_metadata_handler(args: FileMetadataInput, ctx: ToolExecutionContext
     sha: str | None = None
     line_count: int | None = None
     if kind == "file" and st.st_size <= 2_097_152:
-        raw = resolved.read_bytes()
+        fd, _ = _open_existing_regular_file_fd(resolved, approved_roots=ctx.approved_roots)
+        try:
+            raw = _read_fd_bounded(fd, 2_097_152)
+        finally:
+            os.close(fd)
         sha = hashlib.sha256(raw).hexdigest()
         if b"\x00" not in raw[:4096]:
             line_count = len(raw.decode("utf-8", errors="replace").splitlines())

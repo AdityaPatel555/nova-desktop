@@ -2,13 +2,17 @@
 
 from __future__ import annotations
 
+import os
 import subprocess
+import sys
 from pathlib import Path
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from nova.security.policy import fence_untrusted_content, resolve_safe_workspace_path
+from nova.security.policy import WorkspaceBoundaryError, fence_untrusted_content, resolve_safe_workspace_path
+from nova.tools.file_tools import verify_directory_no_reparse
 from nova.tools.registry import ToolDefinition, ToolExecutionContext
+from nova.tools.system_tools import _verify_trusted_binary
 
 
 class GitPathInput(BaseModel):
@@ -36,12 +40,41 @@ class GitCommandOutput(BaseModel):
 
 def _resolve_repo_dir(raw_path: str, ctx: ToolExecutionContext) -> Path:
     resolved = resolve_safe_workspace_path(raw_path, ctx.approved_roots, allow_nonexistent_leaf=False)
-    return resolved if resolved.is_dir() else resolved.parent
+    repo_dir = resolved if resolved.is_dir() else resolved.parent
+    return verify_directory_no_reparse(repo_dir, ctx.approved_roots)
+
+
+def _resolve_trusted_git_executable() -> Path:
+    candidates: list[tuple[Path, Path]] = []
+    if sys.platform == "win32":
+        for env_key in ("ProgramW6432", "ProgramFiles", "ProgramFiles(x86)"):
+            base = os.environ.get(env_key, "").strip()
+            if base:
+                for sub in ("Git\\cmd", "Git\\bin"):
+                    d = Path(base) / sub
+                    candidates.append((d / "git.exe", d))
+        local_app = os.environ.get("LOCALAPPDATA", "").strip()
+        if local_app:
+            d = Path(local_app) / "Programs" / "Git" / "cmd"
+            candidates.append((d / "git.exe", d))
+    else:
+        for d in (Path("/usr/bin"), Path("/usr/local/bin")):
+            candidates.append((d / "git", d))
+
+    for cand, parent in candidates:
+        if not cand.exists():
+            continue
+        try:
+            return _verify_trusted_binary(cand, parent)
+        except (WorkspaceBoundaryError, OSError):
+            continue
+    raise WorkspaceBoundaryError("Trusted git executable could not be resolved from fixed installation locations.")
 
 
 def _run_git(repo_dir: Path, args: list[str], timeout_sec: float = 8.0) -> str:
+    git_exe = _resolve_trusted_git_executable()
     proc = subprocess.run(
-        ["git", "-C", str(repo_dir), *args],
+        [str(git_exe), "-c", "core.fsmonitor=false", "-C", str(repo_dir), *args],
         shell=False,
         capture_output=True,
         text=True,
