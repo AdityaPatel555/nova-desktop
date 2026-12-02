@@ -1,53 +1,57 @@
-# NOVA Local IPC Protocol Specification (v1.0)
+# NOVA Local IPC Protocol Specification (v1.1)
 
-**Version:** `1.0`  
+**Version:** `1.1` (backward-compatible with `1.0`; `MAJOR = 1`)  
 **Transport:** Newline-delimited JSON (NDJSON) over supervised `stdin` / `stdout`  
 **Log stream:** `stderr` only (never emit logs to `stdout`)
 
 ## 1. Framing and Limits
 
 - Encoding: UTF-8, single-line JSON object per message, terminated by `\n`.
-- `MAX_MESSAGE_BYTES`: `1_048_576` (1 MiB) per line on both reader and writer sides.
-- `protocol_version`: Mandatory `"MAJOR.MINOR"` string (`"1.0"`).
-  - Major version mismatch (`MAJOR != 1`) MUST fail safely with `UNSUPPORTED_PROTOCOL_VERSION`.
-- Request correlation: Every request MUST include a non-empty `id` string (e.g. `req_<uuid>`). Every response or error MUST echo the exact originating `id`.
-- Timeouts: Default request timeout in the Rust host is `10_000 ms`. Pending timed-out requests are evicted cleanly without blocking subsequent requests.
-- Cancellation semantics: Requests or tasks cancelled by the host or user either fail immediately with `CANCELLED` or terminate cleanly during `system.shutdown`.
+- `MAX_MESSAGE_BYTES`: `1_048_576` (1 MiB per NDJSON line).
+- `protocol_version`: Mandatory `"MAJOR.MINOR"` string (`"1.1"`). Unknown major versions fail safely with `UNSUPPORTED_PROTOCOL_VERSION`.
+- Request correlation: Every request includes a unique `id`. Every response or error echoes the originating `id`.
+- Streaming sessions: `conversation.submit` returns immediately with `{ accepted: true, session_id, ... }` so `stdin` remains responsive to concurrent `conversation.cancel`, `system.health`, or `system.shutdown` requests while Qwen generates tokens.
 
-## 2. Envelope Types
+## 2. Standard Error Codes
 
-1. **Request** (Host → Python):
-   `{ "protocol_version": "1.0", "id": "req_...", "method": "...", "params": { ... } }`
-2. **Response** (Python → Host):
-   `{ "protocol_version": "1.0", "id": "req_...", "result": { ... } }`
-3. **Error** (Python → Host):
-   `{ "protocol_version": "1.0", "id": "req_..." | null, "error": { "code": "...", "message": "...", "retryable": false, "details": { ... } } }`
-   (`id` is `null` only when the request JSON/envelope could not be parsed to extract an `id`.)
-4. **Event** (Python → Host):
-   `{ "protocol_version": "1.0", "event": "...", "sequence": 1, "correlation_id": null | "req_...", "payload": { ... } }`
+- M1 codes: `PARSE_ERROR`, `MESSAGE_TOO_LARGE`, `INVALID_REQUEST`, `UNSUPPORTED_PROTOCOL_VERSION`, `METHOD_NOT_FOUND`, `INVALID_PARAMS`, `INTERNAL_ERROR`, `SHUTTING_DOWN`, `CANCELLED`.
+- M2 codes:
+  - `OLLAMA_UNREACHABLE`: Local Ollama HTTP server is not reachable.
+  - `MODEL_NOT_FOUND`: Configured Ollama model tag is not installed locally.
+  - `GENERATION_TIMEOUT`: Ollama request exceeded configured timeout.
+  - `STREAM_INTERRUPTED`: Ollama stream ended prematurely before `done: true`.
+  - `OLLAMA_MALFORMED_RESPONSE`: Ollama returned invalid JSON or unexpected chunk shape.
+  - `CONVERSATION_NOT_FOUND`: Requested conversation ID does not exist.
+  - `CONVERSATION_BUSY`: A generation session is already active for the conversation.
+  - `DATABASE_UNAVAILABLE`: Encrypted database failed to open or migrate.
+  - `ENCRYPTION_KEY_ERROR`: DPAPI key retrieval/decryption or SQLCipher `PRAGMA key` verification failed.
 
-## 3. Standard Error Codes
+## 3. M1 + M2 Methods
 
-- `PARSE_ERROR`: Malformed UTF-8 or invalid JSON.
-- `MESSAGE_TOO_LARGE`: Line exceeds `MAX_MESSAGE_BYTES`.
-- `INVALID_REQUEST`: Envelope failed schema validation.
-- `UNSUPPORTED_PROTOCOL_VERSION`: Major version incompatible with `"1.0"`.
-- `METHOD_NOT_FOUND`: Unknown method name.
-- `INVALID_PARAMS`: Method params failed Pydantic validation.
-- `INTERNAL_ERROR`: Unhandled service failure (redacted).
-- `SHUTTING_DOWN`: Request received after shutdown initiated.
-- `CANCELLED`: Request cancelled before completion.
+### Core Lifecycle (M1)
+- `system.handshake`
+- `system.health` (alias `service.health`)
+- `agent.echo`
+- `system.shutdown` (alias `service.shutdown`)
 
-## 4. M1 Methods
+### Conversational & Model Settings (M2)
+- `conversation.list`: List saved conversations ordered by `updated_at DESC`, with optional `search` query (uses FTS5 + title match).
+- `conversation.create`: Create a new conversation with optional title, model, and thinking preference.
+- `conversation.get`: Fetch conversation metadata and full persisted message history.
+- `conversation.rename`: Rename an existing conversation.
+- `conversation.delete`: Delete a conversation and cascade-remove its messages and FTS5 entries.
+- `conversation.submit`: Persist the user turn, create a streaming assistant message record, start background Ollama streaming with a unique `session_id`, and return immediately.
+- `conversation.cancel`: Cancel an active streaming session by `session_id` (or `conversation_id`), closing the Ollama connection immediately and preserving partial content as `cancelled`.
+- `settings.get`: Return persisted `model_preferences` and current Ollama status.
+- `settings.update`: Validate and persist updated model preferences (model, host, context_length, keep_alive, temperature, thinking_enabled, system_prompt).
+- `models.inspect`: Query Ollama `/api/tags` and `/api/show` for installed models and model capabilities (`thinking`, `tools`, `vision`, `context_length`, `quantization_level`).
 
-- `system.handshake`: Negotiates protocol compatibility and returns runtime identity & supported methods.
-- `system.health` (alias `service.health`): Returns Python service uptime/PID/status plus local Ollama connectivity & `qwen3.5:9b` availability.
-- `agent.echo`: Echoes input text, optional metadata, and correlation info through the full IPC pipeline.
-- `system.shutdown` (alias `service.shutdown`): Initiates graceful shutdown, emits `service.shutting_down`, and exits cleanly with code `0`.
+## 4. M1 + M2 Events
 
-## 5. M1 Events
-
-- `service.ready`: Emitted immediately after startup before reading requests.
-- `service.health_changed`: Emitted when observed health transitions.
-- `service.shutting_down`: Emitted before clean loop termination.
-- `agent.event`: Streaming/event notification (e.g. emitted during `agent.echo` when `emit_event: true`).
+- M1 events: `service.ready`, `service.health_changed`, `service.shutting_down`, `agent.event`.
+- M2 streaming events (all include `session_id`, `conversation_id`, `message_id`):
+  - `conversation.started`: Generation initiated (`model`, `thinking_enabled`).
+  - `conversation.delta`: Progressive chunk (`delta`, `phase: "reasoning" | "responding"`, `chunk_index`). Raw model `thinking` text is NEVER transmitted in `delta` or stored; when `phase == "reasoning"`, `delta` is `""`.
+  - `conversation.completed`: Generation succeeded (`content`, `status: "completed"`, token counts and timing metadata when provided by Ollama).
+  - `conversation.cancelled`: Generation stopped by user/shutdown (`partial_content`, `status: "cancelled"`).
+  - `conversation.failed`: Generation failed or stream interrupted (`partial_content`, `status: "failed" | "incomplete"`, `error_code`, `error_message`, `retryable`).

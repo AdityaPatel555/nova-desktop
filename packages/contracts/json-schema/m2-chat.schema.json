@@ -1,0 +1,72 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://nova.local/schemas/ipc-m2-chat-v1.1.json",
+  "title": "NOVA IPC M2 Conversation & Settings Contracts v1.1",
+  "type": "object",
+  "$defs": {
+    "ConversationSummary": {
+      "type": "object",
+      "required": ["id", "title", "created_at", "updated_at", "model", "provider", "thinking_enabled", "message_count"],
+      "properties": {
+        "id": { "type": "string" },
+        "title": { "type": "string" },
+        "created_at": { "type": "string" },
+        "updated_at": { "type": "string" },
+        "model": { "type": "string" },
+        "provider": { "type": "string" },
+        "thinking_enabled": { "type": "boolean" },
+        "message_count": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "MessageRecord": {
+      "type": "object",
+      "required": ["id", "conversation_id", "role", "content", "created_at", "status"],
+      "properties": {
+        "id": { "type": "string" },
+        "conversation_id": { "type": "string" },
+        "role": { "type": "string", "enum": ["system", "user", "assistant"] },
+        "content": { "type": "string" },
+        "created_at": { "type": "string" },
+        "status": { "type": "string", "enum": ["streaming", "completed", "cancelled", "failed", "incomplete"] },
+        "prompt_tokens": { "type": ["integer", "null"] },
+        "completion_tokens": { "type": ["integer", "null"] },
+        "total_duration_ms": { "type": ["number", "null"] },
+        "model": { "type": ["string", "null"] },
+        "error_message": { "type": ["string", "null"] }
+      }
+    },
+    "ModelSettings": {
+      "type": "object",
+      "required": ["provider", "model", "host", "context_length", "keep_alive", "temperature", "thinking_enabled", "system_prompt"],
+      "properties": {
+        "provider": { "type": "string", "enum": ["ollama"] },
+        "model": { "type": "string", "minLength": 1 },
+        "host": { "type": "string", "minLength": 1 },
+        "context_length": { "type": "integer", "minimum": 512, "maximum": 32768 },
+        "keep_alive": { "type": "string", "minLength": 1 },
+        "temperature": { "type": "number", "minimum": 0.0, "maximum": 2.0 },
+        "thinking_enabled": { "type": "boolean" },
+        "system_prompt": { "type": "string" }
+      }
+    },
+    "SubmitParams": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["content"],
+      "properties": {
+        "conversation_id": { "type": ["string", "null"] },
+        "content": { "type": "string", "minLength": 1, "maxLength": 65536 },
+        "thinking_enabled": { "type": ["boolean", "null"] },
+        "session_id": { "type": ["string", "null"] }
+      }
+    },
+    "CancelParams": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "session_id": { "type": ["string", "null"] },
+        "conversation_id": { "type": ["string", "null"] }
+      }
+    }
+  }
+}
