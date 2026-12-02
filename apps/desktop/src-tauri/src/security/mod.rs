@@ -73,6 +73,8 @@ pub struct PendingApproval {
     pub reason: String,
     pub risk_level: String,
     pub reversible: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution_details: Option<Value>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -84,6 +86,7 @@ pub enum BrokerDecision {
         reason: String,
         target_resource: String,
         reversible: bool,
+        execution_details: Option<Value>,
     },
     Deny {
         reason: String,
@@ -217,6 +220,13 @@ impl PermissionBroker {
             .remove(invocation_id)
     }
 
+    pub fn clear_task_pending(&self, task_id: &str) {
+        self.pending_approvals
+            .lock()
+            .expect("approvals lock poisoned")
+            .retain(|_, v| v.task_id != task_id);
+    }
+
     pub fn evaluate_authorization_request(&self, payload: &Value) -> BrokerDecision {
         if self.is_emergency_stopped() {
             return BrokerDecision::Deny {
@@ -283,6 +293,14 @@ impl PermissionBroker {
             }
         }
 
+        let execution_details = payload
+            .get("execution_details")
+            .filter(|v| v.is_object())
+            .cloned();
+
+        let mut approval_reason =
+            format!("Host broker requires explicit user approval for '{tool_name}'.");
+
         if tool_name == "project.run_tests" {
             let profile = args
                 .and_then(|m| m.get("profile"))
@@ -294,6 +312,52 @@ impl PermissionBroker {
                 return BrokerDecision::Deny {
                     reason: format!("Test profile '{profile}' blocked by host allowlist."),
                 };
+            }
+            if let Some(details) = execution_details.as_ref().and_then(Value::as_object) {
+                let exe_str = details
+                    .get("executable")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim();
+                let exe_lower = exe_str.to_ascii_lowercase();
+                let origin = details
+                    .get("executable_origin")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                if exe_str.is_empty()
+                    || exe_lower.ends_with(".cmd")
+                    || exe_lower.ends_with(".bat")
+                    || exe_lower.ends_with(".ps1")
+                    || exe_lower.contains("\\.venv\\scripts\\pytest")
+                    || exe_lower.contains("/.venv/bin/pytest")
+                    || exe_lower.contains("\\node_modules\\")
+                    || exe_lower.contains("/node_modules/")
+                    || origin == "project_controlled"
+                    || FORBIDDEN_APPS
+                        .iter()
+                        .any(|sh| exe_lower.ends_with(&format!("\\{sh}")) || exe_lower == *sh)
+                {
+                    return BrokerDecision::Deny {
+                        reason: format!(
+                            "Untrusted or project-local test runner executable rejected by host broker: '{exe_str}'."
+                        ),
+                    };
+                }
+                let proj_dir = details
+                    .get("project_dir")
+                    .and_then(Value::as_str)
+                    .unwrap_or(".");
+                let cmd_str = details
+                    .get("command")
+                    .and_then(Value::as_str)
+                    .unwrap_or(exe_str);
+                approval_reason = format!(
+                    "Running '{profile}' tests executes project-controlled code in '{proj_dir}' via '{cmd_str}'."
+                );
+            } else {
+                approval_reason = format!(
+                    "Running '{profile}' tests executes project-controlled code; explicit approval required."
+                );
             }
         }
 
@@ -336,9 +400,10 @@ impl PermissionBroker {
             )
         {
             return BrokerDecision::RequireApproval {
-                reason: format!("Host broker requires explicit user approval for '{tool_name}'."),
+                reason: approval_reason,
                 target_resource,
                 reversible,
+                execution_details,
             };
         }
 
@@ -620,6 +685,76 @@ mod tests {
             "sanitized_args": {}
         }));
         assert!(matches!(stopped_res, BrokerDecision::Deny { .. }));
+
+        // Reset emergency stop and verify project.run_tests approval binding & runner checks
+        broker.set_emergency_stop(false);
+        let bad_runner = broker.evaluate_authorization_request(&json!({
+            "tool_name": "project.run_tests",
+            "category": "execution",
+            "reversible": true,
+            "target_resource": "pytest in .",
+            "sanitized_args": { "profile": "pytest", "path": "." },
+            "execution_details": {
+                "profile": "pytest",
+                "project_dir": root_dir.to_string_lossy(),
+                "executable": format!("{}\\.venv\\Scripts\\pytest.exe", root_dir.to_string_lossy()),
+                "executable_origin": "project_controlled"
+            }
+        }));
+        assert!(matches!(bad_runner, BrokerDecision::Deny { .. }));
+
+        let good_runner = broker.evaluate_authorization_request(&json!({
+            "tool_name": "project.run_tests",
+            "category": "execution",
+            "reversible": true,
+            "target_resource": "pytest in .",
+            "sanitized_args": { "profile": "pytest", "path": "." },
+            "execution_details": {
+                "executes_project_code": true,
+                "profile": "pytest",
+                "project_dir": root_dir.to_string_lossy(),
+                "executable": "C:\\Python313\\python.exe",
+                "command": "C:\\Python313\\python.exe -m pytest -q",
+                "executable_origin": "nova_runtime_managed"
+            }
+        }));
+        match good_runner {
+            BrokerDecision::RequireApproval {
+                reason,
+                execution_details,
+                ..
+            } => {
+                assert!(reason.contains("project-controlled code"));
+                assert!(execution_details.is_some());
+            }
+            other => panic!("Expected RequireApproval, got {other:?}"),
+        }
+
+        // Single-use take_pending + clear_task_pending prevents stale approvals
+        broker.record_pending(PendingApproval {
+            task_id: "t1".to_string(),
+            invocation_id: "inv_t1".to_string(),
+            tool_name: "file.write".to_string(),
+            target_resource: "README.md".to_string(),
+            reason: "r".to_string(),
+            risk_level: "medium".to_string(),
+            reversible: true,
+            execution_details: None,
+        });
+        broker.record_pending(PendingApproval {
+            task_id: "t2".to_string(),
+            invocation_id: "inv_t2".to_string(),
+            tool_name: "file.write".to_string(),
+            target_resource: "README.md".to_string(),
+            reason: "r".to_string(),
+            risk_level: "medium".to_string(),
+            reversible: true,
+            execution_details: None,
+        });
+        broker.clear_task_pending("t1");
+        assert!(broker.take_pending("inv_t1").is_none());
+        assert!(broker.take_pending("inv_t2").is_some());
+        assert!(broker.take_pending("inv_t2").is_none());
 
         let _ = fs::remove_dir_all(&tmp);
     }

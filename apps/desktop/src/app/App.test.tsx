@@ -754,4 +754,64 @@ describe('NOVA M2 Desktop Shell', () => {
       expect(screen.getByRole('button', { name: /Resume Agent/i })).toBeInTheDocument();
     });
   });
+
+  it('renders project-controlled code warning, executable provenance, command, and directory for project.run_tests approvals', async () => {
+    const { host, emitEvent } = createMockHost(makeSnapshot());
+    render(<App host={host} />);
+
+    fireEvent.click(screen.getByRole('button', { name: 'Tasks' }));
+    await waitFor(() => {
+      expect(screen.getByText(/Autonomous Agent Execution/i)).toBeInTheDocument();
+    });
+
+    act(() => {
+      emitEvent({
+        protocol_version: '1.1',
+        event: 'task.awaiting_approval',
+        sequence: 20,
+        correlation_id: 'r_proj_test',
+        payload: {
+          task_id: 'task_test_run',
+          invocation_id: 'inv_proj_test',
+          tool_name: 'project.run_tests',
+          target_resource: 'pytest in .',
+          reason:
+            "Running 'pytest' tests executes project-controlled code inside 'D:\\dev\\nova' via 'D:\\dev\\nova\\.venv\\Scripts\\python.exe -m pytest -q'.",
+          risk_level: 'high',
+          reversible: true,
+          execution_details: {
+            executes_project_code: true,
+            warning:
+              'Running this test suite executes project-controlled test scripts and code inside the target workspace directory.',
+            profile: 'pytest',
+            project_dir: 'D:\\dev\\nova\\apps\\intelligence',
+            executable: 'D:\\dev\\nova\\apps\\intelligence\\.venv\\Scripts\\python.exe',
+            command: 'D:\\dev\\nova\\apps\\intelligence\\.venv\\Scripts\\python.exe -m pytest -q',
+            executable_origin: 'nova_runtime_managed',
+            env_keys: ['PATH', 'SYSTEMROOT', 'TEMP'],
+          },
+        },
+      });
+    });
+
+    await waitFor(() => {
+      expect(screen.getByText('Executes Project-Controlled Code')).toBeInTheDocument();
+    });
+    expect(screen.getByText('pytest')).toBeInTheDocument();
+    expect(screen.getByText('D:\\dev\\nova\\apps\\intelligence')).toBeInTheDocument();
+    expect(screen.getByText(/nova_runtime_managed/)).toBeInTheDocument();
+    expect(
+      screen.getByText('D:\\dev\\nova\\apps\\intelligence\\.venv\\Scripts\\python.exe -m pytest -q'),
+    ).toBeInTheDocument();
+    expect(screen.getByText('PATH, SYSTEMROOT, TEMP')).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Deny' }));
+    await waitFor(() => {
+      expect(host.resolveTaskApproval).toHaveBeenCalledWith({
+        taskId: 'task_test_run',
+        invocationId: 'inv_proj_test',
+        approved: false,
+      });
+    });
+  });
 });

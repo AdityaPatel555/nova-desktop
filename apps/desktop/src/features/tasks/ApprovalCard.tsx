@@ -10,6 +10,10 @@ interface ApprovalCardProps {
 }
 
 export function ApprovalCard({ approval, resolving, onDecision }: ApprovalCardProps) {
+  const details = approval.execution_details ?? null;
+  const isProjectCodeExec =
+    Boolean(details?.executes_project_code) || approval.tool_name === 'project.run_tests';
+
   return (
     <div
       role="dialog"
@@ -29,11 +33,58 @@ export function ApprovalCard({ approval, resolving, onDecision }: ApprovalCardPr
         </div>
       </div>
 
-      <dl className="mt-3 grid grid-cols-[120px_1fr] gap-y-1.5 text-xs">
+      {isProjectCodeExec ? (
+        <div className="mt-3 rounded-lg border border-red-500/40 bg-red-950/35 px-3 py-2 text-xs text-red-100">
+          <p className="font-semibold text-red-200">Executes Project-Controlled Code</p>
+          <p className="mt-0.5 text-red-100/90">
+            {details?.warning ??
+              'Running this test suite will execute project-controlled scripts and code inside the selected project directory.'}
+          </p>
+        </div>
+      ) : null}
+
+      <dl className="mt-3 grid grid-cols-[140px_1fr] gap-y-1.5 text-xs">
         <dt className="text-zinc-400">Proposed Tool</dt>
         <dd className="font-mono text-zinc-100">{approval.tool_name}</dd>
         <dt className="text-zinc-400">Affected Target</dt>
         <dd className="break-all font-mono text-amber-100">{approval.target_resource}</dd>
+        {details?.profile ? (
+          <>
+            <dt className="text-zinc-400">Test Profile</dt>
+            <dd className="font-mono text-zinc-100">{details.profile}</dd>
+          </>
+        ) : null}
+        {details?.project_dir ? (
+          <>
+            <dt className="text-zinc-400">Project Directory</dt>
+            <dd className="break-all font-mono text-zinc-100">{details.project_dir}</dd>
+          </>
+        ) : null}
+        {details?.executable ? (
+          <>
+            <dt className="text-zinc-400">Resolved Executable</dt>
+            <dd className="break-all font-mono text-zinc-100">
+              {details.executable}
+              {details.executable_origin ? (
+                <span className="ml-2 text-[11px] text-cyan-300">
+                  ({details.executable_origin})
+                </span>
+              ) : null}
+            </dd>
+          </>
+        ) : null}
+        {details?.command ? (
+          <>
+            <dt className="text-zinc-400">Resolved Command</dt>
+            <dd className="break-all font-mono text-amber-100">{details.command}</dd>
+          </>
+        ) : null}
+        {details?.env_keys && details.env_keys.length > 0 ? (
+          <>
+            <dt className="text-zinc-400">Environment Keys</dt>
+            <dd className="break-all font-mono text-zinc-300">{details.env_keys.join(', ')}</dd>
+          </>
+        ) : null}
         <dt className="text-zinc-400">Why Required</dt>
         <dd className="text-zinc-200">{approval.reason}</dd>
       </dl>

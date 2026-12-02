@@ -243,6 +243,12 @@ export function App({ host = novaHost }: AppProps) {
             const invId =
               typeof evt.payload.invocation_id === 'string' ? evt.payload.invocation_id : '';
             if (invId) {
+              const rawDetails =
+                evt.payload.execution_details &&
+                typeof evt.payload.execution_details === 'object' &&
+                !Array.isArray(evt.payload.execution_details)
+                  ? (evt.payload.execution_details as PendingApprovalPrompt['execution_details'])
+                  : null;
               setPendingApproval({
                 task_id: evtTaskId,
                 invocation_id: invId,
@@ -259,6 +265,7 @@ export function App({ host = novaHost }: AppProps) {
                 risk_level:
                   typeof evt.payload.risk_level === 'string' ? evt.payload.risk_level : 'medium',
                 reversible: Boolean(evt.payload.reversible),
+                execution_details: rawDetails,
               });
             }
           }

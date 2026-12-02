@@ -322,6 +322,13 @@ impl Supervisor {
             on_event: Arc::new(move |evt| {
                 if evt.event == "agent.authorization_requested" {
                     supervisor_for_auth.handle_authorization_event(&evt);
+                } else if matches!(
+                    evt.event.as_str(),
+                    "task.completed" | "task.failed" | "task.cancelled"
+                ) {
+                    if let Some(tid) = evt.payload.get("task_id").and_then(Value::as_str) {
+                        supervisor_for_auth.inner.broker.clear_task_pending(tid);
+                    }
                 }
                 if evt.event != "conversation.delta" {
                     let mut events = inner_evt
@@ -492,6 +499,7 @@ impl Supervisor {
                 reason,
                 target_resource,
                 reversible,
+                execution_details,
             } => {
                 self.inner.broker.record_pending(PendingApproval {
                     task_id: task_id.clone(),
@@ -501,6 +509,7 @@ impl Supervisor {
                     reason: reason.clone(),
                     risk_level: risk_level.clone(),
                     reversible,
+                    execution_details: execution_details.clone(),
                 });
                 self.inner.sink.on_event(EventEnvelope {
                     protocol_version: PROTOCOL_VERSION.to_string(),
@@ -515,6 +524,7 @@ impl Supervisor {
                         "reason": reason,
                         "risk_level": risk_level,
                         "reversible": reversible,
+                        "execution_details": execution_details,
                     }),
                 });
             }

@@ -361,6 +361,17 @@ export interface EmergencyStopResponse {
   cancelled_tasks: string[];
 }
 
+export interface ApprovalExecutionDetails {
+  executes_project_code?: boolean;
+  warning?: string;
+  profile?: string;
+  project_dir?: string;
+  executable?: string;
+  command?: string;
+  executable_origin?: string;
+  env_keys?: string[];
+}
+
 export interface PendingApprovalPrompt {
   task_id: string;
   invocation_id: string;
@@ -369,4 +380,5 @@ export interface PendingApprovalPrompt {
   reason: string;
   risk_level: RiskLevel | string;
   reversible: boolean;
+  execution_details?: ApprovalExecutionDetails | null;
 }

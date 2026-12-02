@@ -80,9 +80,9 @@
   - `task.created`: Task persisted in `queued` state.
   - `task.plan_ready`: Bounded execution plan steps created (`plan`, `rationale`).
   - `task.progress`: Task state or step/tool status transition (`status`, `step_count`, `tool_call_count`, `current_step`, `tool_invocation`).
-  - `agent.authorization_requested`: Python proposes a validated tool invocation (`invocation_id`, `tool_name`, `sanitized_args`, `category`, `risk_level`, `reversible`, `target_resource`) for Rust Host Permission Broker evaluation.
+  - `agent.authorization_requested`: Python proposes a validated tool invocation (`invocation_id`, `tool_name`, `sanitized_args`, `category`, `risk_level`, `reversible`, `target_resource`, optional `reason` and `execution_details`) for Rust Host Permission Broker evaluation.
   - `agent.permission_denied`: Host Permission Broker immediately denied an unauthorized operation (`task_id`, `invocation_id`, `tool_name`, `reason`).
-  - `task.awaiting_approval`: Rust Permission Broker deferred an operation for explicit user approval (`invocation_id`, `tool_name`, `target_resource`, `reason`, `risk_level`, `reversible`).
+  - `task.awaiting_approval`: Rust Permission Broker deferred an operation for explicit user approval (`invocation_id`, `tool_name`, `target_resource`, `reason`, `risk_level`, `reversible`, optional `execution_details`).
   - `task.completed`: Task verified and completed (`summary`, `verification_status`, `verification_summary`).
   - `task.failed`: Task terminated due to error, budget, or verification failure (`error_code`, `error_message`).
   - `task.cancelled`: Task cancelled by user, approval rejection, or emergency stop.
