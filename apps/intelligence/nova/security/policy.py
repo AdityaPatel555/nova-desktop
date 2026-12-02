@@ -21,9 +21,9 @@ ALLOWED_TEST_PROFILES: dict[str, tuple[str, ...]] = {
 }
 
 ALLOWED_APP_PROFILES: dict[str, dict[str, Any]] = {
-    "notepad": {"executable": "notepad.exe", "accepts_path": True},
-    "calc": {"executable": "calc.exe", "accepts_path": False},
-    "explorer": {"executable": "explorer.exe", "accepts_path": True},
+    "notepad": {"executable_name": "notepad.exe", "trusted_root": "system32", "accepts_path": True},
+    "calc": {"executable_name": "calc.exe", "trusted_root": "system32", "accepts_path": False},
+    "explorer": {"executable_name": "explorer.exe", "trusted_root": "windows", "accepts_path": True},
 }
 
 FORBIDDEN_EXECUTABLES = frozenset(

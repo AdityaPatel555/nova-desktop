@@ -11,6 +11,7 @@ import subprocess
 import sys
 import time
 from collections import Counter
+from pathlib import Path
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -19,6 +20,11 @@ from nova.security.policy import (
     ALLOWED_APP_PROFILES,
     WorkspaceBoundaryError,
     resolve_safe_workspace_path,
+)
+from nova.tools.file_tools import (
+    _norm_case_path,
+    _open_existing_regular_file_fd,
+    verify_directory_no_reparse,
 )
 from nova.tools.registry import ToolDefinition, ToolExecutionContext
 
@@ -63,8 +69,105 @@ class OpenApplicationInput(BaseModel):
 
 class OpenApplicationOutput(BaseModel):
     app_name: str
+    executable_path: str | None = None
     pid: int
     launched: bool
+
+
+def _get_windows_trusted_dirs() -> dict[str, Path]:
+    """Query OS Windows/System32/ProgramW6432 locations via Win32 APIs (never PATH or CWD)."""
+    if sys.platform != "win32":
+        return {}
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    sys_buf = ctypes.create_unicode_buffer(512)
+    win_buf = ctypes.create_unicode_buffer(512)
+    sys_len = k32.GetSystemDirectoryW(sys_buf, 512)
+    win_len = k32.GetSystemWindowsDirectoryW(win_buf, 512)
+    if sys_len == 0 or win_len == 0:
+        raise WorkspaceBoundaryError("Failed to query trusted Windows system directories.")
+
+    system_dir = verify_directory_no_reparse(Path(sys_buf.value), None)
+    windows_dir = verify_directory_no_reparse(Path(win_buf.value), None)
+    trusted: dict[str, Path] = {"system32": system_dir, "windows": windows_dir}
+
+    # Derive Program Files on the OS system drive without trusting PATH.
+    prog_files_env = os.environ.get("ProgramW6432") or os.environ.get("ProgramFiles")
+    if prog_files_env:
+        pf = Path(prog_files_env)
+        if pf.is_absolute() and pf.exists() and pf.anchor.lower() == windows_dir.anchor.lower():
+            try:
+                trusted["program_files"] = verify_directory_no_reparse(pf, None)
+            except (WorkspaceBoundaryError, OSError):
+                pass
+    return trusted
+
+
+def _verify_trusted_binary(candidate: Path, trusted_dir: Path) -> Path:
+    """Ensure candidate executable is a real non-reparse regular binary directly inside trusted_dir."""
+    if sys.platform == "win32" and candidate.suffix.lower() != ".exe":
+        raise WorkspaceBoundaryError(f"Refusing non-.exe executable '{candidate}'.")
+    verify_directory_no_reparse(trusted_dir, None)
+    fd, final_path = _open_existing_regular_file_fd(candidate, approved_roots=None)
+    os.close(fd)
+    if _norm_case_path(final_path.parent) != _norm_case_path(trusted_dir):
+        raise WorkspaceBoundaryError(
+            f"Executable '{final_path}' escapes trusted directory '{trusted_dir}'."
+        )
+    if not os.access(final_path, os.X_OK):
+        raise WorkspaceBoundaryError(f"Executable '{final_path}' is not runnable.")
+    return final_path
+
+
+def resolve_trusted_desktop_executable(app_name: str) -> Path:
+    """Resolve an allowlisted desktop application strictly from OS-trusted locations."""
+    profile = ALLOWED_APP_PROFILES.get(app_name)
+    if profile is None:
+        raise WorkspaceBoundaryError(f"Application '{app_name}' is not allowlisted.")
+
+    if sys.platform != "win32":
+        raise WorkspaceBoundaryError(
+            f"Application '{app_name}' cannot be resolved on non-Windows host without platform allowlist."
+        )
+
+    trusted_dirs = _get_windows_trusted_dirs()
+    root_key = str(profile["trusted_root"])
+    exe_name = str(profile["executable_name"])
+    trusted_dir = trusted_dirs.get(root_key)
+    if trusted_dir is None:
+        raise WorkspaceBoundaryError(
+            f"Trusted OS directory '{root_key}' for '{app_name}' could not be verified."
+        )
+
+    candidate = trusted_dir / exe_name
+    try:
+        return _verify_trusted_binary(candidate, trusted_dir)
+    except (FileNotFoundError, OSError, WorkspaceBoundaryError) as exc:
+        # Never fall back to CWD, PATH, or user-writable WindowsApps App Execution Aliases.
+        raise WorkspaceBoundaryError(
+            f"Trusted executable for '{app_name}' could not be verified at '{candidate}': {exc}"
+        ) from exc
+
+
+def _resolve_trusted_nvidia_smi() -> Path | None:
+    if sys.platform != "win32":
+        return None
+    try:
+        trusted_dirs = _get_windows_trusted_dirs()
+    except (WorkspaceBoundaryError, OSError):
+        return None
+    candidates: list[tuple[Path, Path]] = []
+    if "system32" in trusted_dirs:
+        candidates.append((trusted_dirs["system32"] / "nvidia-smi.exe", trusted_dirs["system32"]))
+    if "program_files" in trusted_dirs:
+        nvsmi_dir = trusted_dirs["program_files"] / "NVIDIA Corporation" / "NVSMI"
+        if nvsmi_dir.exists():
+            candidates.append((nvsmi_dir / "nvidia-smi.exe", nvsmi_dir))
+    for cand, parent in candidates:
+        try:
+            return _verify_trusted_binary(cand, parent)
+        except (FileNotFoundError, OSError, WorkspaceBoundaryError):
+            continue
+    return None
 
 
 def _windows_ram_stats() -> tuple[int, int, float]:
@@ -117,13 +220,13 @@ def _windows_cpu_percent() -> float | None:
 
 
 def _gpu_summary() -> str | None:
-    nvsmi = shutil.which("nvidia-smi")
-    if not nvsmi:
+    nvsmi = _resolve_trusted_nvidia_smi()
+    if nvsmi is None:
         return None
     try:
         proc = subprocess.run(
             [
-                nvsmi,
+                str(nvsmi),
                 "--query-gpu=name,memory.used,memory.total,utilization.gpu",
                 "--format=csv,noheader,nounits",
             ],
@@ -222,7 +325,8 @@ def system_open_application_handler(
     if profile is None:
         raise WorkspaceBoundaryError(f"Application '{args.app_name}' is not allowlisted.")
 
-    cmd = [str(profile["executable"])]
+    exe_path = resolve_trusted_desktop_executable(args.app_name)
+    cmd = [str(exe_path)]
     if args.target_path:
         if not profile.get("accepts_path"):
             raise WorkspaceBoundaryError(f"Application '{args.app_name}' does not accept path arguments.")
@@ -232,7 +336,12 @@ def system_open_application_handler(
         cmd.append(str(resolved))
 
     proc = subprocess.Popen(cmd, shell=False)
-    return OpenApplicationOutput(app_name=args.app_name, pid=proc.pid, launched=True)
+    return OpenApplicationOutput(
+        app_name=args.app_name,
+        executable_path=str(exe_path),
+        pid=proc.pid,
+        launched=True,
+    )
 
 
 def build_system_tools() -> list[ToolDefinition]:
