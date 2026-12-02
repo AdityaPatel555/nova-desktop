@@ -1,6 +1,11 @@
 import { invoke } from '@tauri-apps/api/core';
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import type {
+  AgentBudgetConfig,
+  AgentCancelResponse,
+  AgentSubmitResponse,
+  AgentTaskDetailResponse,
+  AgentTaskListResponse,
   CancelConversationResponse,
   CommandError,
   ConversationDeleteResponse,
@@ -8,6 +13,7 @@ import type {
   ConversationListResponse,
   ConversationSingleResponse,
   EchoResult,
+  EmergencyStopResponse,
   EventEnvelope,
   HealthResult,
   ModelInspectResponse,
@@ -17,6 +23,8 @@ import type {
   SettingsUpdateResponse,
   ShortcutStatus,
   SubmitConversationResponse,
+  ToolsListResponse,
+  WorkspaceRootsResponse,
 } from '@/types/nova';
 
 export function isTauriRuntime(): boolean {
@@ -70,6 +78,26 @@ export interface NovaHostApi {
   getModelSettings: () => Promise<SettingsResponse>;
   updateModelSettings: (patch: SettingsPatch) => Promise<SettingsUpdateResponse>;
   inspectOllamaModel: (model?: string) => Promise<ModelInspectResponse>;
+  listWorkspaceRoots: () => Promise<WorkspaceRootsResponse>;
+  addWorkspaceRoot: (path: string) => Promise<WorkspaceRootsResponse>;
+  removeWorkspaceRoot: (path: string) => Promise<WorkspaceRootsResponse>;
+  listTools: () => Promise<ToolsListResponse>;
+  submitAgentTask: (opts: {
+    objective: string;
+    conversationId?: string;
+    thinkingEnabled?: boolean;
+    budget?: AgentBudgetConfig;
+  }) => Promise<AgentSubmitResponse>;
+  cancelAgentTask: (taskId: string, reason?: string) => Promise<AgentCancelResponse>;
+  emergencyStopAgent: (active: boolean, reason?: string) => Promise<EmergencyStopResponse>;
+  listAgentTasks: (limit?: number) => Promise<AgentTaskListResponse>;
+  getAgentTask: (taskId: string) => Promise<AgentTaskDetailResponse>;
+  resolveTaskApproval: (opts: {
+    taskId: string;
+    invocationId: string;
+    approved: boolean;
+    reason?: string;
+  }) => Promise<Record<string, unknown>>;
   onServiceStatus: (cb: (snapshot: ServiceSnapshot) => void) => Promise<UnlistenFn>;
   onServiceEvent: (cb: (event: EventEnvelope) => void) => Promise<UnlistenFn>;
   onShortcutTriggered: (cb: () => void) => Promise<UnlistenFn>;
@@ -112,6 +140,30 @@ export const novaHost: NovaHostApi = {
   getModelSettings: () => invoke<SettingsResponse>('get_model_settings'),
   updateModelSettings: (patch) => invoke<SettingsUpdateResponse>('update_model_settings', { patch }),
   inspectOllamaModel: (model) => invoke<ModelInspectResponse>('inspect_ollama_model', { model }),
+  listWorkspaceRoots: () => invoke<WorkspaceRootsResponse>('list_workspace_roots'),
+  addWorkspaceRoot: (path) => invoke<WorkspaceRootsResponse>('add_workspace_root', { path }),
+  removeWorkspaceRoot: (path) => invoke<WorkspaceRootsResponse>('remove_workspace_root', { path }),
+  listTools: () => invoke<ToolsListResponse>('list_tools'),
+  submitAgentTask: (opts) =>
+    invoke<AgentSubmitResponse>('submit_agent_task', {
+      objective: opts.objective,
+      conversationId: opts.conversationId,
+      thinkingEnabled: opts.thinkingEnabled,
+      budget: opts.budget,
+    }),
+  cancelAgentTask: (taskId, reason) =>
+    invoke<AgentCancelResponse>('cancel_agent_task', { taskId, reason }),
+  emergencyStopAgent: (active, reason) =>
+    invoke<EmergencyStopResponse>('emergency_stop_agent', { active, reason }),
+  listAgentTasks: (limit) => invoke<AgentTaskListResponse>('list_agent_tasks', { limit }),
+  getAgentTask: (taskId) => invoke<AgentTaskDetailResponse>('get_agent_task', { taskId }),
+  resolveTaskApproval: (opts) =>
+    invoke<Record<string, unknown>>('resolve_task_approval', {
+      taskId: opts.taskId,
+      invocationId: opts.invocationId,
+      approved: opts.approved,
+      reason: opts.reason,
+    }),
   onServiceStatus: (cb) => listen<ServiceSnapshot>('nova://service-status', (e) => cb(e.payload)),
   onServiceEvent: (cb) => listen<EventEnvelope>('nova://service-event', (e) => cb(e.payload)),
   onShortcutTriggered: (cb) => listen('nova://shortcut-triggered', () => cb()),
