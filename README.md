@@ -2,7 +2,7 @@
 
 NOVA is an open-source (Apache 2.0), local-first AI desktop operator for Windows 11 built with **Tauri 2 + Rust + React/TypeScript**, a supervised **Python 3.13** intelligence service, and **Ollama (`qwen3.5:9b`)**.
 
-> **Current Status:** Milestone 1 (M1 — Desktop Foundation & Python Intelligence Service) complete.  
+> **Current Status:** Milestone 2 (M2 — Local AI Intelligence & Conversational System) complete on top of the M1 desktop foundation.  
 > Planning and validation documents in `docs/planning/` and `docs/validation/` are preserved verbatim as the source of truth.
 
 ## Repository Structure
@@ -11,18 +11,19 @@ NOVA is an open-source (Apache 2.0), local-first AI desktop operator for Windows
 D:\dev\nova/
 ├── apps/
 │   ├── desktop/                    # Tauri 2 + React + TypeScript desktop app
-│   │   ├── src/                    # Minimal dark UI, Floating Orb, Compact Panel, Dashboard
-│   │   └── src-tauri/              # Rust host, process supervisor, IPC, tray, shortcut, Win32 Job Object
+│   │   ├── src/                    # Dark UI, Floating Orb, Compact Panel, Chat (GFM), Settings, Dashboard
+│   │   └── src-tauri/              # Rust host, process supervisor, IPC v1.1, tray, shortcut, Win32 Job Object
 │   └── intelligence/               # Python 3.13.14 intelligence service (dedicated .venv)
-│       ├── nova/                   # app, ipc, models (Ollama health), observability (stderr JSON logs)
-│       └── tests/                  # Pytest unit & stream loop suite
+│       ├── nova/                   # app, ipc, models (Ollama /api/chat), chat, storage (SQLCipher+DPAPI), observability
+│       └── tests/                  # Pytest unit, SQLCipher/DPAPI, cancellation & live qwen3.5:9b integration tests
 ├── packages/
-│   └── contracts/                  # IPC v1.0 protocol spec, JSON Schemas, NDJSON examples
+│   └── contracts/                  # IPC v1.1 protocol spec, JSON Schemas, NDJSON examples
 ├── docs/
 │   ├── adr/                        # Architectural Decision Records (ADR-001)
 │   ├── planning/                   # Authoritative PRD, System Architecture, Blueprint, Decision Register
 │   ├── validation/                 # M0.1, M0.2, M0.3 validation reports
-│   └── M1_IMPLEMENTATION_REPORT.md # M1 completion evidence and checklist
+│   ├── M1_IMPLEMENTATION_REPORT.md # M1 completion pointer
+│   └── M2_IMPLEMENTATION_REPORT.md # M2 completion evidence, benchmarks, and checklist
 ├── scripts/                        # dev.ps1 launcher and M0.2 test-qwen-tool-roundtrip.ps1
 ├── .env.example                    # Non-secret environment configuration template
 ├── LICENSE                         # Apache License 2.0
@@ -72,14 +73,20 @@ Or run the built release executable:
 D:\dev\nova\apps\desktop\src-tauri\target\release\nova_desktop.exe
 ```
 
-## Rust ↔ Python IPC Protocol (`v1.0`)
+## Rust ↔ Python IPC Protocol (`v1.1`)
 
 - **Transport:** UTF-8 newline-delimited JSON (NDJSON) over supervised `stdin`/`stdout`.
 - **Logs:** Strictly on `stderr` as redacted single-line JSON (`stdout` is reserved exclusively for IPC).
 - **Limits:** `1,048,576` bytes max per message line; `10,000 ms` default request timeout; major-version compatibility check (`1.x`).
 - **M1 Methods:** `system.handshake`, `system.health` (alias `service.health`), `agent.echo`, `system.shutdown` (alias `service.shutdown`).
-- **Events:** `service.ready`, `agent.event`, `service.shutting_down`.
+- **M2 Methods:** `conversation.{list,create,get,rename,delete,submit,cancel}`, `settings.{get,update}`, `models.inspect`.
+- **Events:** `service.{ready,health_changed,shutting_down}`, `agent.event`, `conversation.{started,delta,completed,cancelled,failed}`.
 - See `packages/contracts/PROTOCOL.md` and `packages/contracts/json-schema/` for full schemas.
+
+## Encrypted Persistence & Model Configuration
+
+- Conversations, messages, and settings persist in `%LOCALAPPDATA%\NOVA\data\nova.db` (overridable via `NOVA_DATA_DIR`), encrypted with `sqlcipher3` and unlocked using a Windows DPAPI-protected 256-bit key (`nova.key.dpapi`).
+- Raw `qwen3.5:9b` internal chain-of-thought traces (`thinking`) remain separated from user-facing messages and are never emitted as ordinary conversation text.
 
 ## Process Lifecycle & Supervision
 
@@ -97,13 +104,14 @@ Copy `.env.example` to `.env` locally (never commit `.env`):
 - `NOVA_OLLAMA_TIMEOUT_SEC` (default `3`)
 - `NOVA_GLOBAL_SHORTCUT` (default `Ctrl+Shift+Space`)
 - `NOVA_LOG_LEVEL` (default `INFO`)
-- `NOVA_PYTHON_PATH` / `NOVA_INTELLIGENCE_DIR` (optional overrides for dev Python path)
+- `NOVA_PYTHON_PATH` / `NOVA_INTELLIGENCE_DIR` / `NOVA_DATA_DIR` (optional overrides for dev paths)
 
 ## Testing Commands
 
 ```powershell
-# Python unit & IPC stream tests
-D:\dev\nova\apps\intelligence\.venv\Scripts\pytest.exe -v
+# Python unit, SQLCipher/DPAPI, cancellation & live qwen3.5:9b tests
+cd D:\dev\nova\apps\intelligence
+.\.venv\Scripts\pytest.exe tests -v
 
 # Frontend type check, unit tests, and production build
 cd D:\dev\nova\apps\desktop
@@ -118,9 +126,9 @@ cargo clippy --all-targets -- -D warnings
 cargo test -- --nocapture
 ```
 
-## Known Limitations & M2 Dependencies
+## Known Limitations & M3 Dependencies
 
-- **M1 Scope:** Orb states `listening`, `thinking`, `speaking` are simulated (no mic/Whisper/Kokoro until M4). Tasks, Memory, and Skills dashboard tabs are M1 navigation placeholders for M3, M5, and M6.
-- **No model inference yet:** M1 verifies Ollama `/api/tags` and `qwen3.5:9b` availability without running chat completions or pulling models.
-- **Dev venv execution:** Python runs via `.venv` in M1; packaged sidecar bundling is deferred to M8.
-- **M2 Readiness:** M2 will build `ModelProvider` and the streaming Ollama `/api/chat` adapter on top of the M1 IPC contract (`conversation.submit`, `conversation.delta`, `conversation.completed`).
+- **M2 Scope:** Live Orb states cover `idle`, `thinking`, and `error`; `listening`, `working`, and `speaking` remain labeled as future M3/M4 capabilities until tool execution and audio subsystems exist. Tasks, Memory, and Skills tabs remain scoped for M3, M5, and M6.
+- **No Tool Execution Yet:** `ChatRequest.tools` / `ChatMessage.tool_calls` compatibility is preserved in the model adapter without executing desktop tools in M2.
+- **Dev venv execution:** Python runs via `.venv`; packaged sidecar bundling is deferred to M8.
+- **M3 Readiness:** M3 will implement supervised desktop tool execution, confirmation gates, and execution audit trails on top of M2's streaming core and SQLCipher storage.
