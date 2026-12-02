@@ -1,0 +1,70 @@
+# Operating System
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Environment & Secrets
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.pfx
+*.p12
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+dist/
+build/
+.venv/
+venv/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+
+# Node / Frontend
+node_modules/
+apps/desktop/dist/
+apps/desktop/.vite/
+*.tsbuildinfo
+*.local
+
+# Rust / Tauri
+target/
+apps/desktop/src-tauri/target/
+apps/desktop/src-tauri/gen/schemas/
+**/*.rs.bk
+*.pdb
+
+# Databases & Local Runtime Data
+*.db
+*.sqlite
+*.sqlite3
+*.db-wal
+*.db-shm
+*.db-journal
+nova_data/
+logs/
+*.log
+
+# AI Models & Audio/Media Assets
+*.gguf
+*.onnx
+*.bin
+*.safetensors
+*.pt
+*.pth
+*.wav
+*.mp3
+
+# IDE
+.vscode/*
+!.vscode/extensions.json
+!.vscode/settings.json
+.idea/
