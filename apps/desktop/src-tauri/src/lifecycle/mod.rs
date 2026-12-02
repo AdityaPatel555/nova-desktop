@@ -65,6 +65,7 @@ struct Inner {
     state: Mutex<SupervisorState>,
     handle: Mutex<Option<Arc<PythonProcessHandle>>>,
     generation: AtomicU64,
+    monitor_generation: AtomicU64,
     shutting_down: AtomicBool,
     restart_timestamps: Mutex<VecDeque<Instant>>,
     handshake: Mutex<Option<HandshakeResult>>,
@@ -89,6 +90,7 @@ impl Supervisor {
                 state: Mutex::new(SupervisorState::Stopped),
                 handle: Mutex::new(None),
                 generation: AtomicU64::new(0),
+                monitor_generation: AtomicU64::new(0),
                 shutting_down: AtomicBool::new(false),
                 restart_timestamps: Mutex::new(VecDeque::new()),
                 handshake: Mutex::new(None),
@@ -168,13 +170,16 @@ impl Supervisor {
             Some(tokio::runtime::Handle::current());
         self.inner.shutting_down.store(false, Ordering::SeqCst);
         self.spawn_and_handshake().await?;
-        self.spawn_health_monitor();
+        let monitor_gen = self.inner.monitor_generation.fetch_add(1, Ordering::SeqCst) + 1;
+        self.spawn_health_monitor(monitor_gen);
         Ok(self.snapshot())
     }
 
     pub async fn restart(&self) -> Result<ServiceSnapshot, NovaError> {
         *self.inner.runtime.lock().expect("runtime lock poisoned") =
             Some(tokio::runtime::Handle::current());
+        // Advance generation before stopping so the intentional exit does not trigger crash-recovery.
+        self.inner.generation.fetch_add(1, Ordering::SeqCst);
         self.stop_current_process().await;
         self.inner
             .restart_timestamps
@@ -228,6 +233,7 @@ impl Supervisor {
     pub async fn shutdown(&self) {
         self.inner.shutting_down.store(true, Ordering::SeqCst);
         self.inner.generation.fetch_add(1, Ordering::SeqCst);
+        self.inner.monitor_generation.fetch_add(1, Ordering::SeqCst);
         self.stop_current_process().await;
         self.set_state(SupervisorState::Stopped);
     }
@@ -469,16 +475,15 @@ impl Supervisor {
         self.inner.sink.on_snapshot(self.snapshot());
     }
 
-    fn spawn_health_monitor(&self) {
+    fn spawn_health_monitor(&self, monitor_gen: u64) {
         let sup = self.clone();
-        let gen_at_start = self.inner.generation.load(Ordering::SeqCst);
         tokio::spawn(async move {
             loop {
                 tokio::time::sleep(HEALTH_POLL_INTERVAL).await;
                 if sup.inner.shutting_down.load(Ordering::SeqCst) {
                     break;
                 }
-                if sup.inner.generation.load(Ordering::SeqCst) != gen_at_start {
+                if sup.inner.monitor_generation.load(Ordering::SeqCst) != monitor_gen {
                     break;
                 }
                 let state = *sup.inner.state.lock().expect("state lock poisoned");

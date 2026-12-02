@@ -61,31 +61,60 @@ pub fn get_shortcut_status(state: State<'_, AppState>) -> ShortcutStatus {
     state.shortcut_status.clone()
 }
 
-#[tauri::command]
-pub fn toggle_window_visibility(app: AppHandle) -> Result<bool, CommandError> {
-    if let Some(window) = app.get_webview_window("main") {
-        let visible = window.is_visible().unwrap_or(true);
-        if visible {
-            window.hide().map_err(|e| CommandError {
-                code: "WINDOW_ERROR".to_string(),
-                message: e.to_string(),
-                retryable: false,
-            })?;
-            Ok(false)
-        } else {
-            window.show().map_err(|e| CommandError {
-                code: "WINDOW_ERROR".to_string(),
-                message: e.to_string(),
-                retryable: false,
-            })?;
-            let _ = window.set_focus();
-            Ok(true)
-        }
-    } else {
-        Err(CommandError {
+pub fn toggle_or_focus_window_impl(app: &AppHandle) -> Result<bool, CommandError> {
+    let Some(window) = app.get_webview_window("main") else {
+        return Err(CommandError {
             code: "WINDOW_NOT_FOUND".to_string(),
             message: "Main window is unavailable".to_string(),
             retryable: false,
-        })
+        });
+    };
+
+    let visible = window.is_visible().unwrap_or(false);
+    let minimized = window.is_minimized().unwrap_or(false);
+
+    if visible && !minimized {
+        window.hide().map_err(|e| CommandError {
+            code: "WINDOW_ERROR".to_string(),
+            message: e.to_string(),
+            retryable: false,
+        })?;
+        Ok(false)
+    } else {
+        if minimized {
+            window.unminimize().map_err(|e| CommandError {
+                code: "WINDOW_ERROR".to_string(),
+                message: e.to_string(),
+                retryable: false,
+            })?;
+        }
+        window.show().map_err(|e| CommandError {
+            code: "WINDOW_ERROR".to_string(),
+            message: e.to_string(),
+            retryable: false,
+        })?;
+        let _ = window.set_focus();
+        Ok(true)
     }
+}
+
+#[tauri::command]
+pub fn toggle_window_visibility(app: AppHandle) -> Result<bool, CommandError> {
+    toggle_or_focus_window_impl(&app)
+}
+
+#[tauri::command]
+pub fn hide_main_window(app: AppHandle) -> Result<(), CommandError> {
+    let Some(window) = app.get_webview_window("main") else {
+        return Err(CommandError {
+            code: "WINDOW_NOT_FOUND".to_string(),
+            message: "Main window is unavailable".to_string(),
+            retryable: false,
+        });
+    };
+    window.hide().map_err(|e| CommandError {
+        code: "WINDOW_ERROR".to_string(),
+        message: e.to_string(),
+        retryable: false,
+    })
 }

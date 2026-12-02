@@ -34,6 +34,7 @@ export interface NovaHostApi {
   restartIntelligenceService: () => Promise<ServiceSnapshot>;
   getShortcutStatus: () => Promise<ShortcutStatus>;
   toggleWindowVisibility: () => Promise<boolean>;
+  hideMainWindow: () => Promise<void>;
   onServiceStatus: (cb: (snapshot: ServiceSnapshot) => void) => Promise<UnlistenFn>;
   onServiceEvent: (cb: (event: EventEnvelope) => void) => Promise<UnlistenFn>;
   onShortcutTriggered: (cb: () => void) => Promise<UnlistenFn>;
@@ -46,6 +47,7 @@ export const novaHost: NovaHostApi = {
   restartIntelligenceService: () => invoke<ServiceSnapshot>('restart_intelligence_service'),
   getShortcutStatus: () => invoke<ShortcutStatus>('get_shortcut_status'),
   toggleWindowVisibility: () => invoke<boolean>('toggle_window_visibility'),
+  hideMainWindow: () => invoke<void>('hide_main_window'),
   onServiceStatus: (cb) => listen<ServiceSnapshot>('nova://service-status', (e) => cb(e.payload)),
   onServiceEvent: (cb) => listen<EventEnvelope>('nova://service-event', (e) => cb(e.payload)),
   onShortcutTriggered: (cb) => listen('nova://shortcut-triggered', () => cb()),

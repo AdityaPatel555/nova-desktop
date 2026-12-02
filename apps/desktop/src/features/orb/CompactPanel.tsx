@@ -44,7 +44,12 @@ export function CompactPanel({
     <div className="mx-auto flex max-w-xl flex-col gap-4 rounded-2xl border border-zinc-800 bg-zinc-950/95 p-5 shadow-2xl">
       <div className="flex items-center justify-between gap-4">
         <div className="flex items-center gap-3">
-          <NovaOrb state={orbState} size="md" simulated={simulatedState !== null} />
+          <NovaOrb
+            state={orbState}
+            size="md"
+            simulated={simulatedState !== null}
+            onClick={onExpandDashboard}
+          />
           <div>
             <div className="flex items-center gap-2">
               <h2 className="text-sm font-semibold tracking-wide text-zinc-100">NOVA</h2>

@@ -58,6 +58,7 @@ function createMockHost(snapshot: ServiceSnapshot): NovaHostApi {
       error: null,
     }),
     toggleWindowVisibility: vi.fn().mockResolvedValue(true),
+    hideMainWindow: vi.fn().mockResolvedValue(undefined),
     onServiceStatus: vi.fn().mockResolvedValue(() => {}),
     onServiceEvent: vi.fn().mockResolvedValue(() => {}),
     onShortcutTriggered: vi.fn().mockResolvedValue(() => {}),
@@ -106,6 +107,10 @@ describe('NOVA App M1 Shell', () => {
 
     fireEvent.click(screen.getByRole('button', { name: /Compact Orb Panel/i }));
     expect(screen.getByLabelText('Echo test message')).toBeInTheDocument();
+
+    // Clicking the floating orb in Compact mode expands back to Dashboard.
+    fireEvent.click(screen.getByRole('button', { name: /NOVA orb state/i }));
+    expect(screen.getByRole('button', { name: /Compact Orb Panel/i })).toBeInTheDocument();
   });
 
   it('surfaces errors and error orb state when Python service fails', async () => {

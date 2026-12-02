@@ -15,8 +15,9 @@ use tauri::{
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
 
 use crate::commands::{
-    check_service_health, get_service_snapshot, get_shortcut_status, restart_intelligence_service,
-    send_echo_message, toggle_window_visibility, AppState, ShortcutStatus,
+    check_service_health, get_service_snapshot, get_shortcut_status, hide_main_window,
+    restart_intelligence_service, send_echo_message, toggle_or_focus_window_impl,
+    toggle_window_visibility, AppState, ShortcutStatus,
 };
 use crate::ipc::EventEnvelope;
 use crate::lifecycle::{ServiceSnapshot, Supervisor, SupervisorSink};
@@ -38,16 +39,7 @@ impl SupervisorSink for TauriSink {
 }
 
 fn toggle_or_focus_window(app: &AppHandle) {
-    if let Some(window) = app.get_webview_window("main") {
-        let visible = window.is_visible().unwrap_or(false);
-        if visible {
-            let _ = window.hide();
-        } else {
-            let _ = window.show();
-            let _ = window.unminimize();
-            let _ = window.set_focus();
-        }
-    }
+    let _ = toggle_or_focus_window_impl(app);
 }
 
 fn setup_tray(app: &AppHandle) -> Result<(), String> {
@@ -167,6 +159,7 @@ pub fn run() {
             restart_intelligence_service,
             get_shortcut_status,
             toggle_window_visibility,
+            hide_main_window,
         ])
         .build(tauri::generate_context!())
         .expect("error while building NOVA tauri application");

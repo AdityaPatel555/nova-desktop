@@ -131,7 +131,7 @@ export function App({ host = novaHost }: AppProps) {
   const handleHideWindow = useCallback(async () => {
     if (!runningInTauri) return;
     try {
-      await host.toggleWindowVisibility();
+      await host.hideMainWindow();
     } catch (err) {
       setEchoError(formatCommandError(err));
     }

@@ -172,5 +172,129 @@ async fn python_unexpected_crash_triggers_bounded_restart_and_halt() {
         "Supervisor should halt in Failed state after exceeding bounded restart budget"
     );
 
+    // Verify manual recovery via restart() restores service and does not spawn a duplicate child.
+    let recovered = supervisor
+        .restart()
+        .await
+        .expect("Manual restart after Failed should recover service");
+    assert!(matches!(
+        recovered.state,
+        SupervisorState::Ready | SupervisorState::Degraded
+    ));
+    let recovered_pid = recovered.pid.expect("Recovered PID should exist");
+    assert_eq!(recovered.restart_count, 0);
+
+    // Wait past the 500ms crash-backoff window and verify no spurious second restart replaced the PID.
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    let settled = supervisor.snapshot();
+    assert_eq!(settled.pid, Some(recovered_pid));
+    assert_eq!(settled.restart_count, 0);
+
+    let echo_after_recovery = supervisor
+        .send_echo("recovered".to_string())
+        .await
+        .expect("Echo should succeed after recovery");
+    assert_eq!(echo_after_recovery.echo, "recovered");
+    assert_eq!(echo_after_recovery.pid, recovered_pid);
+
     supervisor.shutdown().await;
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert!(!is_pid_alive(recovered_pid));
+}
+
+#[tokio::test]
+async fn ipc_sequential_invalid_unavailable_timeout_and_ollama_degraded() {
+    use nova_desktop_lib::error::NovaError;
+    use nova_desktop_lib::process_manager::{ProcessCallbacks, PythonProcessHandle};
+    use serde_json::json;
+
+    let mut config =
+        SidecarLaunchConfig::discover_dev_default().expect("Python intelligence venv should exist");
+    // Point Ollama to an unused localhost port so we also verify graceful Ollama-unavailable handling.
+    config.env.push((
+        "NOVA_OLLAMA_BASE_URL".to_string(),
+        "http://127.0.0.1:19999".to_string(),
+    ));
+
+    let supervisor = Supervisor::new(config.clone(), Arc::new(NoopSink));
+
+    // Calling send_echo before start must report ServiceUnavailable cleanly.
+    let unavail_err = supervisor
+        .send_echo("offline".to_string())
+        .await
+        .unwrap_err();
+    assert!(matches!(unavail_err, NovaError::ServiceUnavailable { .. }));
+
+    let snap = supervisor
+        .start()
+        .await
+        .expect("Should start even when Ollama is down");
+    assert_eq!(snap.state, SupervisorState::Degraded);
+    let health = snap.health.expect("Health should be populated");
+    assert_eq!(health.status, "degraded");
+    assert!(!health.ollama.reachable);
+    assert!(health.ollama.error.is_some());
+
+    // Multiple sequential requests with distinct correlation IDs.
+    let mut seen_ids = std::collections::HashSet::new();
+    for i in 0..5 {
+        let msg = format!("seq-msg-{i}");
+        let res = supervisor
+            .send_echo(msg.clone())
+            .await
+            .expect("Sequential echo should succeed");
+        assert_eq!(res.echo, msg);
+        assert!(seen_ids.insert(res.correlation_id));
+    }
+
+    // Invalid params (empty message) must return INVALID_PARAMS without breaking the IPC loop.
+    let invalid_err = supervisor.send_echo(String::new()).await.unwrap_err();
+    assert!(matches!(
+        invalid_err,
+        NovaError::IpcProtocol { ref code, .. } if code == "INVALID_PARAMS"
+    ));
+
+    // Confirm subsequent valid echo still succeeds and stderr captured structured logs.
+    let post_err = supervisor
+        .send_echo("still-alive".to_string())
+        .await
+        .expect("IPC loop must stay healthy after validation error");
+    assert_eq!(post_err.echo, "still-alive");
+    let snap_after = supervisor.snapshot();
+    assert!(
+        !snap_after.recent_logs.is_empty(),
+        "Expected structured logs on stderr"
+    );
+
+    supervisor.shutdown().await;
+
+    // Request timeout test against a sleeping Python process.
+    let timeout_cfg = SidecarLaunchConfig {
+        program: config.program,
+        args: vec![
+            "-c".to_string(),
+            "import sys, time; sys.stdin.readline(); time.sleep(2)".to_string(),
+        ],
+        working_dir: config.working_dir,
+        env: vec![],
+    };
+    let handle = PythonProcessHandle::spawn(
+        &timeout_cfg,
+        ProcessCallbacks {
+            on_event: Arc::new(|_| {}),
+            on_stderr: Arc::new(|_| {}),
+            on_exit: Arc::new(|_| {}),
+        },
+    )
+    .expect("Should spawn timeout test child");
+
+    let timeout_err = handle
+        .send_request("agent.echo", json!({"message": "slow"}), 150)
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        timeout_err,
+        NovaError::Timeout { timeout_ms: 150 }
+    ));
+    handle.kill_and_wait();
 }
