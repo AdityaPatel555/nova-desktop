@@ -178,8 +178,8 @@ impl PermissionBroker {
     }
 
     pub fn remove_root(&self, raw_path: &str) -> Result<Vec<String>, String> {
-        let target_norm =
-            fs::canonicalize(raw_path.trim()).unwrap_or_else(|_| PathBuf::from(raw_path.trim()));
+        let target_norm = canonicalize_clean(Path::new(raw_path.trim()))
+            .unwrap_or_else(|_| PathBuf::from(raw_path.trim()));
         let mut guard = self.approved_roots.lock().expect("roots lock poisoned");
         guard.retain(|p| p != &target_norm && p.to_string_lossy() != raw_path.trim());
         self.save_roots_locked(&guard)?;
@@ -364,6 +364,21 @@ fn has_reparse_or_symlink(path: &Path) -> bool {
     false
 }
 
+fn canonicalize_clean(path: &Path) -> Result<PathBuf, String> {
+    let canon = fs::canonicalize(path).map_err(|e| e.to_string())?;
+    #[cfg(windows)]
+    {
+        let s = canon.to_string_lossy();
+        if let Some(rest) = s.strip_prefix(r"\\?\") {
+            if rest.starts_with("UNC\\") {
+                return Err("UNC network paths are disallowed.".to_string());
+            }
+            return Ok(PathBuf::from(rest));
+        }
+    }
+    Ok(canon)
+}
+
 fn canonicalize_existing_dir(path: &Path) -> Result<PathBuf, String> {
     if !path.exists() {
         return Err(format!(
@@ -377,7 +392,7 @@ fn canonicalize_existing_dir(path: &Path) -> Result<PathBuf, String> {
             path.display()
         ));
     }
-    let canon = fs::canonicalize(path).map_err(|e| e.to_string())?;
+    let canon = canonicalize_clean(path)?;
     if !canon.is_dir() {
         return Err(format!(
             "Workspace root '{}' is not a directory.",
@@ -427,7 +442,7 @@ fn is_sensitive_path(path: &Path) -> bool {
 fn verify_path_in_roots(
     raw_path: &str,
     roots: &[PathBuf],
-    allow_new: bool,
+    _allow_new: bool,
 ) -> Result<PathBuf, String> {
     validate_path_syntax(raw_path)?;
     let input = Path::new(raw_path);
@@ -471,10 +486,7 @@ fn verify_path_in_roots(
         if !probe.exists() {
             continue;
         }
-        if !allow_new && !cand.exists() {
-            // Still verify ancestor inside root if read target doesn't exist
-        }
-        let Ok(canon_ancestor) = fs::canonicalize(&probe) else {
+        let Ok(canon_ancestor) = canonicalize_clean(&probe) else {
             continue;
         };
         for root in roots {
@@ -499,7 +511,7 @@ fn verify_path_in_roots(
                             cand.display()
                         ));
                     }
-                    fs::canonicalize(&cand).map_err(|e| e.to_string())?
+                    canonicalize_clean(&cand)?
                 } else {
                     let tail = cand.strip_prefix(&probe).unwrap_or_else(|_| Path::new(""));
                     if tail

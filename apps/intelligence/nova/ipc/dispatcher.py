@@ -51,6 +51,7 @@ from nova.ipc.protocol import (
 )
 from nova.models.ollama import OllamaProvider, check_ollama_availability
 from nova.models.provider import ModelProvider
+from nova.security.policy import WorkspaceBoundaryError
 from nova.storage.agent_ledger import AgentLedgerRepository, TaskNotFoundError
 from nova.storage.database import DatabaseUnavailableError
 from nova.storage.keyring_dpapi import EncryptionKeyError
@@ -284,6 +285,15 @@ class IpcDispatcher:
                 id=request.id,
                 error=ErrorDetail(
                     code=ErrorCode.EMERGENCY_STOP_ACTIVE,
+                    message=str(exc),
+                    retryable=False,
+                ),
+            )
+        except WorkspaceBoundaryError as exc:
+            return ErrorEnvelope(
+                id=request.id,
+                error=ErrorDetail(
+                    code=ErrorCode.WORKSPACE_BOUNDARY_ERROR,
                     message=str(exc),
                     retryable=False,
                 ),

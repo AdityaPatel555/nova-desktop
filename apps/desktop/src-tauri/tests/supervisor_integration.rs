@@ -3,8 +3,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use nova_desktop_lib::ipc::{
-    CancelConversationResponse, ConversationDetailResponse, EventEnvelope, SettingsResponse,
-    SubmitConversationResponse,
+    AgentSubmitResponse, AgentTaskDetailResponse, CancelConversationResponse,
+    ConversationDetailResponse, EmergencyStopResponse, EventEnvelope, SettingsResponse,
+    SubmitConversationResponse, ToolsListResponse,
 };
 use nova_desktop_lib::lifecycle::{
     NoopSink, ServiceSnapshot, Supervisor, SupervisorSink, SupervisorState,
@@ -502,5 +503,221 @@ async fn m2_rust_python_ollama_streaming_persistence_and_cancel() {
         .expect("Persisted conversation should load after restart");
     assert!(detail.messages.len() >= 2);
     assert!(detail.messages[1].content.contains("NOVA_RUST_PY_OK"));
+    supervisor2.shutdown().await;
+}
+
+#[tokio::test]
+async fn m3_rust_python_agent_broker_approval_and_real_qwen_e2e() {
+    use serde_json::json;
+
+    let data = TempDataGuard::new("m3_e2e");
+    let ws = data.path().join("workspace");
+    std::fs::create_dir_all(&ws).expect("create workspace");
+    let repo_readme = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(|p| p.parent())
+        .and_then(|p| p.parent())
+        .expect("repo root")
+        .join("README.md");
+    std::fs::copy(&repo_readme, ws.join("README.md")).expect("copy README");
+    std::fs::write(ws.join(".env"), "SECRET=DO_NOT_LEAK_ENV").expect("write .env");
+
+    let config = test_config_with_data(data.path());
+    let sink = Arc::new(RecordingSink::new());
+    let supervisor = Supervisor::new(config.clone(), sink.clone());
+    let snap = supervisor.start().await.expect("Supervisor should start");
+
+    // 1. Verify M3 tool registry exposed through Rust -> Python IPC
+    let tools_res: ToolsListResponse = supervisor
+        .call_ipc("tools.list", json!({}))
+        .await
+        .expect("tools.list should succeed");
+    assert!(tools_res.tools.len() >= 15);
+    assert!(tools_res.tools.iter().any(|t| t.name == "file.read"));
+
+    // 2. Register approved root in Rust PermissionBroker and sync to Python
+    let roots = supervisor
+        .broker()
+        .add_root(&ws.to_string_lossy())
+        .expect("add_root should succeed");
+    assert_eq!(roots.len(), 1);
+    let synced = supervisor
+        .sync_workspace_roots()
+        .await
+        .expect("sync_workspace_roots should succeed");
+    assert_eq!(synced.len(), 1);
+
+    // 3. Emergency stop in Rust blocks tasks and forwards to Python
+    supervisor.broker().set_emergency_stop(true);
+    let estop_on: EmergencyStopResponse = supervisor
+        .call_ipc(
+            "agent.emergency_stop",
+            json!({ "active": true, "reason": "test_gate" }),
+        )
+        .await
+        .expect("agent.emergency_stop on");
+    assert!(estop_on.active);
+    let blocked_submit = supervisor
+        .call_ipc::<AgentSubmitResponse>("agent.submit", json!({ "objective": "Blocked task" }))
+        .await;
+    assert!(blocked_submit.is_err());
+
+    supervisor.broker().set_emergency_stop(false);
+    let estop_off: EmergencyStopResponse = supervisor
+        .call_ipc(
+            "agent.emergency_stop",
+            json!({ "active": false, "reason": "resume" }),
+        )
+        .await
+        .expect("agent.emergency_stop off");
+    assert!(!estop_off.active);
+
+    let health = snap.health.expect("health populated");
+    if !health.ollama.reachable || !health.ollama.target_model_installed {
+        supervisor.shutdown().await;
+        eprintln!("Skipping real Qwen M3 Rust integration check because qwen3.5:9b is offline.");
+        return;
+    }
+
+    // 4. Real Qwen multi-tool workspace task through Rust PermissionBroker
+    let sub: AgentSubmitResponse = supervisor
+        .call_ipc(
+            "agent.submit",
+            json!({
+                "objective": "Find the README in my approved NOVA workspace, read it and summarise its project architecture.",
+                "thinking_enabled": false,
+                "budget": { "max_steps": 6, "max_tool_calls": 8, "max_runtime_sec": 120.0 }
+            }),
+        )
+        .await
+        .expect("agent.submit should succeed");
+    let task_id = sub.task.id.clone();
+
+    let mut completed = false;
+    for _ in 0..1200 {
+        {
+            let evts = sink.events.lock().expect("events lock");
+            if evts.iter().any(|e| {
+                e.event == "task.completed"
+                    && e.payload.get("task_id").and_then(|v| v.as_str()) == Some(task_id.as_str())
+            }) {
+                completed = true;
+                break;
+            }
+            if let Some(fail_evt) = evts.iter().find(|e| {
+                e.event == "task.failed"
+                    && e.payload.get("task_id").and_then(|v| v.as_str()) == Some(task_id.as_str())
+            }) {
+                panic!(
+                    "Real Qwen M3 task failed unexpectedly: {:?}",
+                    fail_evt.payload
+                );
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(
+        completed,
+        "Timed out waiting for real Qwen M3 task completion"
+    );
+
+    // 5. Real Qwen approval-gated file_write -> Rust PermissionBroker intercepts & pauses for approval!
+    let sub_write: AgentSubmitResponse = supervisor
+        .call_ipc(
+            "agent.submit",
+            json!({
+                "objective": "Call file_write with path 'approved_note.txt' and content 'M3_BROKER_OK'.",
+                "thinking_enabled": false,
+                "budget": { "max_steps": 4, "max_tool_calls": 4, "max_runtime_sec": 90.0 }
+            }),
+        )
+        .await
+        .expect("write task submit");
+    let write_tid = sub_write.task.id.clone();
+
+    let mut awaiting_inv: Option<String> = None;
+    for _ in 0..600 {
+        {
+            let evts = sink.events.lock().expect("events lock");
+            if let Some(evt) = evts.iter().find(|e| {
+                e.event == "task.awaiting_approval"
+                    && e.payload.get("task_id").and_then(|v| v.as_str()) == Some(write_tid.as_str())
+            }) {
+                awaiting_inv = evt
+                    .payload
+                    .get("invocation_id")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string);
+                break;
+            }
+            if let Some(fail_evt) = evts.iter().find(|e| {
+                e.event == "task.failed"
+                    && e.payload.get("task_id").and_then(|v| v.as_str()) == Some(write_tid.as_str())
+            }) {
+                panic!("Write task failed before approval: {:?}", fail_evt.payload);
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let inv_id = awaiting_inv.expect("Rust PermissionBroker should emit task.awaiting_approval");
+    let pending = supervisor
+        .broker()
+        .take_pending(&inv_id)
+        .expect("Pending approval should be registered in Rust broker");
+    assert_eq!(pending.task_id, write_tid);
+
+    supervisor
+        .call_ipc::<serde_json::Value>(
+            "agent.authorize",
+            json!({
+                "task_id": write_tid,
+                "invocation_id": inv_id,
+                "decision": "allow",
+                "reason": "Approved in integration test",
+                "decided_by": "user_ui"
+            }),
+        )
+        .await
+        .expect("agent.authorize should succeed");
+
+    let mut write_done = false;
+    for _ in 0..600 {
+        {
+            let evts = sink.events.lock().expect("events lock");
+            if evts.iter().any(|e| {
+                e.event == "task.completed"
+                    && e.payload.get("task_id").and_then(|v| v.as_str()) == Some(write_tid.as_str())
+            }) {
+                write_done = true;
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(write_done, "Approved write task should complete cleanly");
+    assert_eq!(
+        std::fs::read_to_string(ws.join("approved_note.txt")).expect("written file exists"),
+        "M3_BROKER_OK"
+    );
+
+    // 6. Restart supervisor and confirm both M3 tasks and ledgers persisted in SQLCipher
+    supervisor.shutdown().await;
+    let supervisor2 = Supervisor::new(config, Arc::new(NoopSink));
+    supervisor2.start().await.expect("second start ok");
+    let detail_read: AgentTaskDetailResponse = supervisor2
+        .call_ipc("agent.get", json!({ "task_id": task_id }))
+        .await
+        .expect("task 1 persisted");
+    assert_eq!(detail_read.task.status, "completed");
+    assert!(!detail_read.invocations.is_empty());
+
+    let detail_write: AgentTaskDetailResponse = supervisor2
+        .call_ipc("agent.get", json!({ "task_id": write_tid }))
+        .await
+        .expect("task 2 persisted");
+    assert_eq!(detail_write.task.approval_required_count, 1);
+    assert_eq!(detail_write.approvals.len(), 1);
+    assert_eq!(detail_write.approvals[0].status, "approved");
+
     supervisor2.shutdown().await;
 }
