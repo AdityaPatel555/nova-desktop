@@ -132,23 +132,23 @@ def list_files_handler(args: ListFilesInput, ctx: ToolExecutionContext) -> ListF
     truncated = False
 
     for child_dir_root, dirs, files in os.walk(target, topdown=True, followlinks=False):
-        dirs[:] = sorted(
-            d
-            for d in dirs
-            if d not in SKIP_DIRS
-            and (args.include_hidden or not d.startswith("."))
-            and not is_sensitive_path(Path(child_dir_root) / d)
-        )
-        for d in dirs:
+        safe_dirs: list[str] = []
+        for d in sorted(dirs):
+            if d in SKIP_DIRS or (not args.include_hidden and d.startswith(".")):
+                continue
             d_path = Path(child_dir_root) / d
+            if is_sensitive_path(d_path):
+                continue
             try:
-                resolved_d = resolve_safe_workspace_path(str(d_path), ctx.approved_roots)
+                resolved_d = resolve_safe_workspace_path(str(d_path), ctx.approved_roots, allow_nonexistent_leaf=False)
             except WorkspaceBoundaryError:
                 continue
+            safe_dirs.append(d)
             entries.append(FileEntry(path=_rel_display(resolved_d, ctx.approved_roots) + "/", kind="dir", size_bytes=0))
             if len(entries) >= args.max_entries:
                 truncated = True
                 break
+        dirs[:] = safe_dirs
         if truncated:
             break
 

@@ -99,8 +99,16 @@ def verify_task_execution(
             issues.append("Objective referenced workspace/system data but zero tools were executed.")
 
     if issues:
-        status = "partial" if (completed and final_text.strip() and not any("mismatch" in i or "denied" in i for i in issues)) else "failed"
-        if completed and denied and final_text.strip():
+        has_integrity_failure = any(
+            "mismatch" in i or "Failed disk verification" in i or "not found on disk" in i
+            for i in issues
+        )
+        status = (
+            "partial"
+            if (completed and final_text.strip() and not has_integrity_failure and not any("denied" in i for i in issues))
+            else "failed"
+        )
+        if completed and denied and final_text.strip() and not has_integrity_failure:
             status = "partial"
         summary = "Verification issues: " + "; ".join(issues)
         if checks:

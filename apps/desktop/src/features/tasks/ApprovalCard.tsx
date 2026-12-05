@@ -44,6 +44,8 @@ export function ApprovalCard({ approval, resolving, onDecision }: ApprovalCardPr
       ) : null}
 
       <dl className="mt-3 grid grid-cols-[140px_1fr] gap-y-1.5 text-xs">
+        <dt className="text-zinc-400">Task ID</dt>
+        <dd className="font-mono text-zinc-300">{approval.task_id}</dd>
         <dt className="text-zinc-400">Proposed Tool</dt>
         <dd className="font-mono text-zinc-100">{approval.tool_name}</dd>
         <dt className="text-zinc-400">Affected Target</dt>

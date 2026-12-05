@@ -797,6 +797,7 @@ describe('NOVA M2 Desktop Shell', () => {
     await waitFor(() => {
       expect(screen.getByText('Executes Project-Controlled Code')).toBeInTheDocument();
     });
+    expect(screen.getByText('task_test_run')).toBeInTheDocument();
     expect(screen.getByText('pytest')).toBeInTheDocument();
     expect(screen.getByText('D:\\dev\\nova\\apps\\intelligence')).toBeInTheDocument();
     expect(screen.getByText(/nova_runtime_managed/)).toBeInTheDocument();
@@ -812,6 +813,44 @@ describe('NOVA M2 Desktop Shell', () => {
         invocationId: 'inv_proj_test',
         approved: false,
       });
+    });
+
+    // Expired/cancelled approval via task.approval_resolved clears stale dialog cleanly
+    act(() => {
+      emitEvent({
+        protocol_version: '1.1',
+        event: 'task.awaiting_approval',
+        sequence: 21,
+        correlation_id: 'r_exp',
+        payload: {
+          task_id: 'task_expired',
+          invocation_id: 'inv_expired',
+          tool_name: 'file.write',
+          target_resource: 'stale.txt',
+          reason: 'Needs approval',
+          risk_level: 'medium',
+          reversible: true,
+        },
+      });
+    });
+    await waitFor(() => {
+      expect(screen.getByText('stale.txt')).toBeInTheDocument();
+    });
+    act(() => {
+      emitEvent({
+        protocol_version: '1.1',
+        event: 'task.approval_resolved',
+        sequence: 22,
+        correlation_id: 'r_exp',
+        payload: {
+          task_id: 'task_expired',
+          invocation_id: 'inv_expired',
+          status: 'expired',
+        },
+      });
+    });
+    await waitFor(() => {
+      expect(screen.queryByRole('dialog', { name: /Tool execution approval required/i })).not.toBeInTheDocument();
     });
   });
 });

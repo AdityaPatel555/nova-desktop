@@ -35,11 +35,17 @@ class AgentLedgerRepository:
         self._db = db
 
     def mark_interrupted_tasks(self) -> int:
-        """Mark active tasks from an ungraceful previous shutdown as failed."""
+        """Mark active tasks and dangling child records from an ungraceful previous shutdown."""
         with self._db.lock:
             conn = self._db.connection()
             now = _utc_now()
             with conn:
+                rows = conn.execute(
+                    "SELECT id FROM tasks WHERE status IN ('queued', 'planning', 'awaiting_approval', 'executing', 'verifying');"
+                ).fetchall()
+                interrupted_ids = [str(r["id"]) for r in rows]
+                if not interrupted_ids:
+                    return 0
                 cur = conn.execute(
                     """
                     UPDATE tasks
@@ -51,6 +57,40 @@ class AgentLedgerRepository:
                     WHERE status IN ('queued', 'planning', 'awaiting_approval', 'executing', 'verifying');
                     """,
                     (now, now),
+                )
+                placeholders = ",".join("?" for _ in interrupted_ids)
+                conn.execute(
+                    f"""
+                    UPDATE task_steps
+                    SET status = 'failed',
+                        completed_at = COALESCE(completed_at, ?)
+                    WHERE task_id IN ({placeholders})
+                      AND status IN ('pending', 'in_progress', 'awaiting_approval');
+                    """,
+                    (now, *interrupted_ids),
+                )
+                conn.execute(
+                    f"""
+                    UPDATE tool_invocations
+                    SET status = 'failed',
+                        error_code = COALESCE(error_code, 'TASK_INTERRUPTED'),
+                        error_message = COALESCE(error_message, 'Tool execution interrupted by previous application exit.'),
+                        completed_at = COALESCE(completed_at, ?)
+                    WHERE task_id IN ({placeholders})
+                      AND status IN ('pending', 'awaiting_approval', 'running');
+                    """,
+                    (now, *interrupted_ids),
+                )
+                conn.execute(
+                    f"""
+                    UPDATE approval_requests
+                    SET status = 'cancelled',
+                        decided_by = COALESCE(decided_by, 'shutdown_recovery'),
+                        decided_at = COALESCE(decided_at, ?)
+                    WHERE task_id IN ({placeholders})
+                      AND status = 'pending';
+                    """,
+                    (now, *interrupted_ids),
                 )
                 return int(cur.rowcount or 0)
 
@@ -398,6 +438,7 @@ class AgentLedgerRepository:
     ) -> ApprovalRequestRecord:
         req_id = f"appr_{uuid.uuid4().hex[:12]}"
         now = _utc_now()
+        safe_reason = redact_secrets(reason)
         with self._db.lock:
             conn = self._db.connection()
             with conn:
@@ -414,7 +455,7 @@ class AgentLedgerRepository:
                         invocation_id,
                         tool_name,
                         redact_secrets(target_resource),
-                        reason,
+                        safe_reason,
                         risk_level,
                         int(reversible),
                         now,
@@ -434,7 +475,7 @@ class AgentLedgerRepository:
             invocation_id=invocation_id,
             tool_name=tool_name,
             target_resource=redact_secrets(target_resource),
-            reason=reason,
+            reason=safe_reason,
             risk_level=risk_level,  # type: ignore[arg-type]
             reversible=reversible,
             status="pending",
@@ -448,10 +489,12 @@ class AgentLedgerRepository:
         approved: bool,
         decided_by: str,
         reason: str | None = None,
+        cancelled: bool = False,
     ) -> None:
         now = _utc_now()
-        app_status = "approved" if approved else "rejected"
+        app_status = "approved" if approved else ("cancelled" if cancelled else "rejected")
         perm_dec = "approved_by_user" if approved else "rejected_by_user"
+        safe_reason = redact_secrets(reason) if reason else None
         with self._db.lock:
             conn = self._db.connection()
             with conn:
@@ -469,7 +512,7 @@ class AgentLedgerRepository:
                     SET permission_decision = ?, decision_reason = COALESCE(?, decision_reason), approved_by = ?
                     WHERE id = ?;
                     """,
-                    (perm_dec, reason, decided_by, invocation_id),
+                    (perm_dec, safe_reason, decided_by, invocation_id),
                 )
 
     def update_tool_invocation(
@@ -508,7 +551,7 @@ class AgentLedgerRepository:
                     """,
                     (
                         permission_decision,
-                        decision_reason,
+                        redact_secrets(decision_reason) if decision_reason else None,
                         approved_by,
                         status,
                         redact_secrets(result_summary) if result_summary else None,

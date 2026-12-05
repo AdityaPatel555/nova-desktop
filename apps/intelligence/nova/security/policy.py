@@ -147,10 +147,38 @@ def _has_reparse_or_symlink(path: Path) -> bool:
     return bool(attrs & FILE_ATTRIBUTE_REPARSE_POINT)
 
 
+_WINDOWS_RESERVED_DEVICES = frozenset(
+    {
+        "con",
+        "prn",
+        "aux",
+        "nul",
+        "com1",
+        "com2",
+        "com3",
+        "com4",
+        "com5",
+        "com6",
+        "com7",
+        "com8",
+        "com9",
+        "lpt1",
+        "lpt2",
+        "lpt3",
+        "lpt4",
+        "lpt5",
+        "lpt6",
+        "lpt7",
+        "lpt8",
+        "lpt9",
+    }
+)
+
+
 def is_sensitive_path(path: Path) -> bool:
     """Return True if target is a protected secret, key, DB, or git internal config file."""
-    parts_lower = [p.lower() for p in path.parts]
-    name_lower = path.name.lower()
+    parts_lower = [p.rstrip(" .").lower() for p in path.parts]
+    name_lower = path.name.rstrip(" .").lower()
     if name_lower in _SAFE_ENV_EXAMPLES:
         return False
     if name_lower in _SENSITIVE_FILENAMES or name_lower.startswith(".env."):
@@ -170,7 +198,7 @@ def is_sensitive_path(path: Path) -> bool:
 def _validate_raw_path_syntax(raw_path: str) -> None:
     if not raw_path or "\x00" in raw_path:
         raise WorkspaceBoundaryError("Path contains empty value or NUL byte.")
-    if raw_path.startswith(("\\\\", "//")):
+    if raw_path.startswith(("\\\\", "//", "\\??\\")):
         raise WorkspaceBoundaryError("UNC and Windows device paths are disallowed.")
     # Reject NTFS Alternate Data Streams (e.g. file.txt:hidden)
     colon_idx = raw_path.find(":")
@@ -180,6 +208,14 @@ def _validate_raw_path_syntax(raw_path: str) -> None:
             raise WorkspaceBoundaryError("Alternate data stream or malformed drive prefix rejected.")
         if ":" in raw_path[2:]:
             raise WorkspaceBoundaryError("Multiple colons / alternate data stream rejected.")
+    for seg in re.split(r"[\\/]+", raw_path):
+        if not seg or seg in (".", ".."):
+            continue
+        if seg.endswith((" ", ".")):
+            raise WorkspaceBoundaryError(f"Path component '{seg}' with trailing dot or space is disallowed.")
+        stem = seg.split(".", 1)[0].lower()
+        if stem in _WINDOWS_RESERVED_DEVICES:
+            raise WorkspaceBoundaryError(f"Windows reserved device name '{seg}' is disallowed.")
 
 
 def normalize_approved_roots(roots: list[str] | tuple[str, ...] | tuple[Path, ...]) -> tuple[Path, ...]:
@@ -293,7 +329,15 @@ class PolicyEngine:
 
         # Reject forbidden shell names anywhere in command/app requests.
         app_name = str(args.get("app_name", "")).strip().lower()
-        if app_name and (app_name in FORBIDDEN_EXECUTABLES or app_name not in ALLOWED_APP_PROFILES):
+        if tool.name == "system.open_application":
+            if not app_name or app_name in FORBIDDEN_EXECUTABLES or app_name not in ALLOWED_APP_PROFILES:
+                return PolicyDecision(
+                    outcome="deny",
+                    reason=f"Application '{app_name}' is not in the NOVA approved application allowlist.",
+                    target_resource=target_resource,
+                    reversible=tool.reversible,
+                )
+        elif app_name and (app_name in FORBIDDEN_EXECUTABLES or app_name not in ALLOWED_APP_PROFILES):
             return PolicyDecision(
                 outcome="deny",
                 reason=f"Application '{app_name}' is not in the NOVA approved application allowlist.",
@@ -347,6 +391,13 @@ class PolicyEngine:
                     )
 
         if tool.name == "system.open_application" and args.get("target_path"):
+            if not ALLOWED_APP_PROFILES.get(app_name, {}).get("accepts_path"):
+                return PolicyDecision(
+                    outcome="deny",
+                    reason=f"Application '{app_name}' does not accept target_path arguments.",
+                    target_resource=str(args["target_path"]),
+                    reversible=tool.reversible,
+                )
             try:
                 resolve_safe_workspace_path(
                     str(args["target_path"]),

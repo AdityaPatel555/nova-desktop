@@ -270,6 +270,22 @@ export function App({ host = novaHost }: AppProps) {
             }
           }
 
+          if (evt.event === 'task.approval_resolved') {
+            const invId =
+              typeof evt.payload.invocation_id === 'string' ? evt.payload.invocation_id : '';
+            setPendingApproval((prev) =>
+              prev && (!invId || prev.invocation_id === invId) ? null : prev,
+            );
+          }
+
+          if (evt.event === 'task.progress' && evtTaskId) {
+            const progStatus =
+              typeof evt.payload.status === 'string' ? evt.payload.status : '';
+            if (progStatus && progStatus !== 'awaiting_approval') {
+              setPendingApproval((prev) => (prev && prev.task_id === evtTaskId ? null : prev));
+            }
+          }
+
           if (evt.event === 'task.completed' || evt.event === 'task.cancelled') {
             setTaskError(null);
             setPendingApproval((prev) => (prev && prev.task_id === evtTaskId ? null : prev));
@@ -660,7 +676,11 @@ export function App({ host = novaHost }: AppProps) {
         setPendingApproval(null);
         await loadTaskDetail(tid);
       } catch (err) {
-        setTaskError(formatCommandError(err));
+        const msg = formatCommandError(err);
+        setTaskError(msg);
+        if (msg.includes('APPROVAL_NOT_FOUND')) {
+          setPendingApproval(null);
+        }
       } finally {
         setResolvingApproval(false);
       }

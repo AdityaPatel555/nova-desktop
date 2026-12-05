@@ -751,6 +751,10 @@ def file_rename_handler(args: FileRenameInput, ctx: ToolExecutionContext) -> Fil
         raise WorkspaceBoundaryError(f"Refusing rename over symlink or reparse point '{args.destination_path}'.")
     _ensure_safe_parent_dirs(dst.parent, ctx.approved_roots)
     verify_directory_no_reparse(verified_src.parent, ctx.approved_roots)
+    if _has_reparse_or_symlink_lstat(verified_src):
+        raise WorkspaceBoundaryError(f"Source '{args.source_path}' became a symlink or reparse point.")
+    if os.path.lexists(dst):
+        raise FileExistsError(f"Destination '{args.destination_path}' already exists.")
 
     if sys.platform == "win32":
         os.rename(verified_src, dst)

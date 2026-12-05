@@ -322,6 +322,10 @@ impl Supervisor {
             on_event: Arc::new(move |evt| {
                 if evt.event == "agent.authorization_requested" {
                     supervisor_for_auth.handle_authorization_event(&evt);
+                } else if evt.event == "task.approval_resolved" {
+                    if let Some(inv_id) = evt.payload.get("invocation_id").and_then(Value::as_str) {
+                        let _ = supervisor_for_auth.inner.broker.take_pending(inv_id);
+                    }
                 } else if matches!(
                     evt.event.as_str(),
                     "task.completed" | "task.failed" | "task.cancelled"

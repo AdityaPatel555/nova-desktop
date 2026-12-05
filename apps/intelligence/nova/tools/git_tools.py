@@ -74,7 +74,16 @@ def _resolve_trusted_git_executable() -> Path:
 def _run_git(repo_dir: Path, args: list[str], timeout_sec: float = 8.0) -> str:
     git_exe = _resolve_trusted_git_executable()
     proc = subprocess.run(
-        [str(git_exe), "-c", "core.fsmonitor=false", "-C", str(repo_dir), *args],
+        [
+            str(git_exe),
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "protocol.ext.allow=never",
+            "-C",
+            str(repo_dir),
+            *args,
+        ],
         shell=False,
         capture_output=True,
         text=True,
@@ -100,13 +109,13 @@ def git_status_handler(args: GitPathInput, ctx: ToolExecutionContext) -> GitComm
 
 def git_diff_handler(args: GitDiffInput, ctx: ToolExecutionContext) -> GitCommandOutput:
     repo_dir = _resolve_repo_dir(args.path, ctx)
-    diff_args = ["diff", "--cached" if args.staged else "--no-ext-diff", "--stat"]
+    diff_args = ["diff", "--cached" if args.staged else "--no-ext-diff", "--no-textconv", "--stat"]
     if args.staged:
-        stat_out = _run_git(repo_dir, ["diff", "--cached", "--stat"])
-        patch_out = _run_git(repo_dir, ["diff", "--cached", "--no-ext-diff"])
+        stat_out = _run_git(repo_dir, ["diff", "--cached", "--no-ext-diff", "--no-textconv", "--stat"])
+        patch_out = _run_git(repo_dir, ["diff", "--cached", "--no-ext-diff", "--no-textconv"])
     else:
-        stat_out = _run_git(repo_dir, ["diff", "--stat"])
-        patch_out = _run_git(repo_dir, ["diff", "--no-ext-diff"])
+        stat_out = _run_git(repo_dir, ["diff", "--no-ext-diff", "--no-textconv", "--stat"])
+        patch_out = _run_git(repo_dir, ["diff", "--no-ext-diff", "--no-textconv"])
     combined = (stat_out + "\n" + patch_out[:12000]).strip() or "(no changes)"
     return GitCommandOutput(
         repo_path=str(repo_dir),

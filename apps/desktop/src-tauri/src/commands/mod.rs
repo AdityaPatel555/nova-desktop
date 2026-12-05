@@ -534,7 +534,7 @@ pub async fn resolve_task_approval(
             }
         })?;
 
-    state
+    let res: Value = state
         .supervisor
         .call_ipc(
             "agent.authorize",
@@ -547,5 +547,15 @@ pub async fn resolve_task_approval(
             }),
         )
         .await
-        .map_err(|e| e.into_command_error())
+        .map_err(|e| e.into_command_error())?;
+
+    if res.get("resolved").and_then(Value::as_bool) == Some(false) {
+        return Err(CommandError {
+            code: "APPROVAL_NOT_FOUND".to_string(),
+            message: "Approval request expired, was cancelled, or is no longer active.".to_string(),
+            retryable: false,
+        });
+    }
+
+    Ok(res)
 }

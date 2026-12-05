@@ -114,36 +114,37 @@ Following initial M3 completion on PR `#1`, a dedicated security-remediation pas
 | **C — Bounded Streaming `file.read`** | `file.read` called `resolved.read_bytes()` loading entire files into RAM before slicing/truncation. | Implemented handle-based `64 KiB` chunked streaming with incremental SHA-256, incremental UTF-8 decoding, multibyte boundary-safe slicing (`_slice_utf8_clean`), and `16 MiB` `MAX_STREAM_READ_BYTES` cap (applied to `verifier.py` and `workspace_tools.py` too). | [test_bounded_file_read.py](file:///D:/dev/nova/apps/intelligence/tests/test_bounded_file_read.py) (4 tests incl. 2.9 MB file with `Path.read_bytes` banned, multibyte UTF-8 cut, concurrent grow/shrink). | Files exceeding `16 MiB` fail closed cleanly rather than emitting partial `sha256`/`total_lines`. |
 | **D — Meaningful `project.run_tests` Execution & Approval** | Resolved workspace `.venv\Scripts\pytest.exe` (project-controlled binary) or `shutil.which("pnpm"/"cargo")` / bare fallback; approval UI lacked command/directory details; no process-tree kill on timeout/cancel. | Removed project-local runner lookup & `PATH` fallbacks (`pytest` uses NOVA runtime `sys.executable -m pytest -q`; `vitest`/`cargo_test` use fixed `.exe` toolchain dirs), pre-resolved & bound `execution_details` through Rust broker into `ApprovalCard`, added **Executes Project-Controlled Code** warning, sanitized child `PATH`, and added Win32 `taskkill /F /T`. | [test_test_runner_security.py](file:///D:/dev/nova/apps/intelligence/tests/test_test_runner_security.py) (4 tests incl. PATH/local-runner poison, grandchild tree kill on cancel & timeout, drift rejection), Rust `security::tests`, Vitest `App.test.tsx`. | Fixed toolchain directories for `pnpm`/`cargo` still assume non-malicious local toolchain binaries (`node`/`pnpm`/`cargo`), and approved test scripts inherently execute project code as warned. |
 | **§7 Cross-Layer Boundary Audit** | `resolve_task_approval` popped `pending_approvals` before checking `task_id`; `git_tools` used bare `"git"`; stale task approvals lingered until timeout. | Added atomic `take_pending_for_task` & `clear_task_pending` in Rust `PermissionBroker`, fixed-location `git.exe` + `-c core.fsmonitor=false`, `resolve_authorization` single-use guard. | [test_security_boundaries_audit.py](file:///D:/dev/nova/apps/intelligence/tests/test_security_boundaries_audit.py) (3 tests) + Rust broker unit assertions. | Formal external third-party penetration audit has not been performed. |
+| **§8 PR #1 Full Audit Hardening** | Rust `PermissionBroker` skipped `target_path` on `system.open_application`, skipped missing path args, skipped `execution_details` validation if omitted, and had Windows 8.3 short-name / case-mismatch junction & trailing-dot/DOS-device bypass gaps; `workspace.list_files` `os.walk` descended into Windows NTFS junctions; `project.detect` used unbounded `read_text`; approval timeouts/cancels left `approval_requests` `pending` & UI dialogs open; malformed JSON tool args coerced to `{}`; disk SHA-256 mismatch could be downgraded to `partial`; crash recovery left child tables active. | Hardened Rust `verify_path_in_roots` (upward reparse walk, CI prefix, trailing-dot/space & DOS device checks), added `target_path` / `execution_details` / required-key enforcement, pruned reparse dirs in `list_files_handler`, bounded `project.detect` FD reads, added `protocol.ext.allow=never` & `--no-textconv` in `git_tools`, added `task.approval_resolved` + `APPROVAL_NOT_FOUND` handling + `ApprovalCard` Task ID, rejected malformed JSON args, enforced `failed` on integrity mismatch, and reconciled child ledger rows in `mark_interrupted_tasks()`. | [test_security_boundaries_audit.py](file:///D:/dev/nova/apps/intelligence/tests/test_security_boundaries_audit.py) (+2 tests), Rust `security::tests`, Vitest `App.test.tsx`. | `os.replace` (`MoveFileExW`) sub-ms rename window remains on Windows; live WebView2 UIA script (`verify_live_m3.ps1`) was not present in the repo for re-execution in this pass. |
 
 ---
 
 ## 8. Tests & Exact Final Results
 
-All checks below ran cleanly after the final code/remediation commit `3e4ea37` on real Windows 11 hardware:
+All automated checks below ran cleanly after the PR #1 security audit fixes on real Windows 11 hardware:
 
 | Suite / Command | Scope | Result | Timing / Count |
 |---|---|---|---|
-| `apps/intelligence\.venv\Scripts\pytest.exe tests -v` | All M1/M2/M3 unit, security remediation (Win32 NTFS junction/race/executable/streaming/runner-tree), SQLCipher v2 ledger, and live `qwen3.5:9b` tests | **PASS** | **`65/65` passed** (`0` skipped) in `78.34s` |
+| `apps/intelligence\.venv\Scripts\python.exe -m pytest tests -v` | All M1/M2/M3 unit, security remediation & PR audit regressions (Win32 NTFS junction/8.3/race/executable/streaming/runner-tree/approval-expiry/crash-recovery), SQLCipher v2 ledger, and live `qwen3.5:9b` tests | **PASS** | **`67/67` passed** (`0` skipped) in `63.02s` |
 | `pnpm typecheck` (`tsc --noEmit`) | TypeScript compilation across React/TS shell | **PASS** | `0` errors |
-| `pnpm test` (`vitest run`) | M1, M2, M3 `App.test.tsx` (incl. `project.run_tests` project-code warning, provenance & command details) | **PASS** | **`7/7` passed** (`1562ms` tests / `4.57s` total) |
-| `pnpm build` (`tsc && vite build`) | Production frontend bundle | **PASS** | Built in `441ms` (`608.79 kB` JS / `186.18 kB` gzip; advisory >500 kB chunk warning) |
+| `pnpm test` (`vitest run`) | M1, M2, M3 `App.test.tsx` (incl. `project.run_tests` project-code warning, Task ID in `ApprovalCard`, and `task.approval_resolved` stale dialog dismissal) | **PASS** | **`7/7` passed** |
+| `pnpm build` (`tsc && vite build`) | Production frontend bundle | **PASS** | Built in `525ms` (`609.28 kB` JS / `186.28 kB` gzip; advisory >500 kB chunk warning) |
 | `cargo fmt --check` | Rust formatting | **PASS** | Exit `0` |
 | `cargo clippy --all-targets -- -D warnings` | Rust lint across host & integration tests | **PASS** | `0` warnings |
-| `cargo test --lib` (`src/lib.rs`) | Rust IPC parsing + `PermissionBroker` unit tests (incl. project test runner guard & atomic task-bound pending approvals) | **PASS** | **`3/3` passed** (`0.01s`) |
-| `cargo test --test supervisor_integration` | Real Rust ↔ Python M1/M2/M3 broker, approval & live `qwen3.5:9b` E2E | **PASS** | **`5/5` passed** (`40.04s`) |
-| `pnpm tauri build --no-bundle` | Production Windows desktop executable | **PASS** | Built `nova_desktop.exe` in `26.51s` (`vite` `325ms`) |
-| Live WebView2 E2E (`verify_live_m3.ps1`) | Live UIA + PrintWindow E2E (`qwen3.5:9b`, workspace root, Approval UI, verified `live_note.txt`, Emergency Stop, DB encryption, clean quit) | **PASS** | Exit `0`, `PY_AFTER_CLOSE=0` |
+| `cargo test --lib` (`src/lib.rs`) | Rust IPC parsing + `PermissionBroker` unit tests (incl. `system.open_application` `target_path`, `project.run_tests` guard, trailing-dot/DOS device checks, 8.3/mixed-case NTFS junction denial, and atomic task-bound pending approvals) | **PASS** | **`3/3` passed** (`0.07s`) |
+| `cargo test --test supervisor_integration` | Real Rust ↔ Python M1/M2/M3 broker, approval & live `qwen3.5:9b` E2E | **PASS** | **`5/5` passed** (`40.16s`) |
+| `pnpm tauri build --no-bundle` | Production Windows desktop executable | **PASS** | Built `nova_desktop.exe` (`37.56s` Rust release, `440ms` Vite) |
+| Live WebView2 E2E (`verify_live_m3.ps1`) | Historical M3 UIA + PrintWindow run (`01_m3_tasks_initial.png`–`04_m3_approved_write_done.png`) | **NOT RE-RUN IN AUDIT** | Script/screenshots are not tracked in repo; WebView2 UI interaction was not re-run in this audit pass |
 | Physical Desktop Global Hotkey / Explorer Tray Context Menu | Default interactive Windows desktop hardware input | **NOT TESTED** | Automated runs use isolated agent desktop (unchanged from M1/M2) |
 
 ---
 
 ## 9. Performance Measurements
 
-- **Live UI Tool Execution:** `workspace.list_files` `8.91 ms`, `file.read` `5.54 ms`, `file.write` (with `.bak` backup + atomic replace + SHA-256 verification) `15.84 ms`.
-- **Full Python Suite (`pytest`, 65 tests incl. live Qwen runs):** `78.34s`.
-- **Full Rust Integration Suite (`supervisor_integration`, 5 tests incl. live Qwen M2+M3):** `40.04s`.
-- **Production Frontend Bundle (`vite build`):** `441ms` (`dist/assets/index-D7hx7D7Z.js` `608.79 kB` / `186.18 kB` gzip; `dist/assets/index-DYaFJadt.css` `42.85 kB` / `7.48 kB` gzip).
-- **Tauri Release Compile (`pnpm tauri build --no-bundle`):** `26.51s`.
+- **Live UI Tool Execution (prior M3 run):** `workspace.list_files` `8.91 ms`, `file.read` `5.54 ms`, `file.write` (with `.bak` backup + atomic replace + SHA-256 verification) `15.84 ms`.
+- **Full Python Suite (`pytest`, 67 tests incl. live Qwen runs):** `63.02s`.
+- **Full Rust Integration Suite (`supervisor_integration`, 5 tests incl. live Qwen M2+M3):** `40.16s`.
+- **Production Frontend Bundle (`vite build`):** `440ms` (`dist/assets/index-CWOrNwgM.js` `609.28 kB` / `186.28 kB` gzip; `dist/assets/index-DYaFJadt.css` `42.85 kB` / `7.48 kB` gzip).
+- **Tauri Release Compile (`pnpm tauri build --no-bundle`):** `37.56s`.
 
 ---
 

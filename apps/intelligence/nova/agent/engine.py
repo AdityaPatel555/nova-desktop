@@ -415,11 +415,46 @@ class AgentEngine:
             if token.cancelled or self.emergency_stop_active:
                 with self._lock:
                     self._auth_waiters.pop(invocation_id, None)
-                return False, "rejected_by_user", "user_cancel", "Cancelled while awaiting approval.", None
+                cancel_reason = "Cancelled while awaiting approval."
+                if local_decision.outcome == "require_approval":
+                    self._ledger.resolve_approval_request(
+                        invocation_id=invocation_id,
+                        approved=False,
+                        decided_by="user_cancel",
+                        reason=cancel_reason,
+                        cancelled=True,
+                    )
+                self._emit_event(
+                    "task.approval_resolved",
+                    {
+                        "task_id": task_id,
+                        "invocation_id": invocation_id,
+                        "status": "cancelled",
+                    },
+                    correlation_id,
+                )
+                return False, "rejected_by_user", "user_cancel", cancel_reason, None
             if time.monotonic() >= deadline:
                 with self._lock:
                     self._auth_waiters.pop(invocation_id, None)
-                return False, "rejected_by_user", "timeout", "Approval request timed out.", None
+                timeout_reason = "Approval request timed out."
+                if local_decision.outcome == "require_approval":
+                    self._ledger.resolve_approval_request(
+                        invocation_id=invocation_id,
+                        approved=False,
+                        decided_by="timeout",
+                        reason=timeout_reason,
+                    )
+                self._emit_event(
+                    "task.approval_resolved",
+                    {
+                        "task_id": task_id,
+                        "invocation_id": invocation_id,
+                        "status": "expired",
+                    },
+                    correlation_id,
+                )
+                return False, "rejected_by_user", "timeout", timeout_reason, None
 
         with self._lock:
             self._auth_waiters.pop(invocation_id, None)
@@ -442,6 +477,7 @@ class AgentEngine:
                 approved=False,
                 decided_by=waiter.decided_by,
                 reason=waiter.reason or "Rejected by user.",
+                cancelled=(waiter.decided_by == "user_cancel"),
             )
         return False, perm, waiter.decided_by, waiter.reason or "Denied by host broker.", None
 
@@ -600,15 +636,18 @@ class AgentEngine:
                     raw_args = fn.get("arguments")
                     call_id = str(call.get("id") or f"call_{uuid.uuid4().hex[:8]}")
 
+                    raw_args_invalid: str | None = None
                     if isinstance(raw_args, str):
                         try:
                             raw_args = json.loads(raw_args)
-                        except json.JSONDecodeError:
-                            raw_args = {}
+                        except json.JSONDecodeError as json_exc:
+                            raw_args_invalid = f"Malformed JSON tool arguments: {json_exc.msg}"
 
                     # Resolve and validate tool schema independently of model
                     try:
                         tool_def = self._registry.resolve(raw_name)
+                        if raw_args_invalid is not None:
+                            raise ToolValidationError(raw_args_invalid)
                         validated_model = self._registry.validate_input(tool_def, raw_args)
                         validated_dict = validated_model.model_dump()
                     except (ToolNotFoundError, ToolValidationError) as exc:

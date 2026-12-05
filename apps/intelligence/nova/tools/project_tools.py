@@ -23,6 +23,7 @@ from nova.security.policy import (
 from nova.tools.file_tools import (
     _norm_case_path,
     _open_existing_regular_file_fd,
+    _read_fd_bounded,
     verify_directory_no_reparse,
 )
 from nova.tools.registry import ToolDefinition, ToolExecutionContext, ToolTimeoutError
@@ -276,6 +277,15 @@ def resolve_project_test_execution(
     raise WorkspaceBoundaryError(f"Unsupported profile '{prof}'.")
 
 
+def _read_manifest_text_safe(path: Path, approved_roots: tuple[Path, ...]) -> str:
+    fd, _ = _open_existing_regular_file_fd(path, approved_roots=approved_roots)
+    try:
+        raw = _read_fd_bounded(fd, 524_288)
+    finally:
+        os.close(fd)
+    return raw.decode("utf-8", errors="replace")
+
+
 def project_detect_handler(args: ProjectDetectInput, ctx: ToolExecutionContext) -> ProjectDetectOutput:
     root = _resolve_dir(args.path, ctx)
     stacks: list[str] = []
@@ -290,7 +300,7 @@ def project_detect_handler(args: ProjectDetectInput, ctx: ToolExecutionContext) 
             if "node" not in stacks:
                 stacks.append("node")
             try:
-                parsed = json.loads(p.read_text(encoding="utf-8", errors="replace"))
+                parsed = json.loads(_read_manifest_text_safe(p, ctx.approved_roots))
                 project_name = project_name or parsed.get("name")
                 meta["node_scripts"] = list((parsed.get("scripts") or {}).keys())[:15]
             except Exception:  # noqa: BLE001
@@ -303,7 +313,7 @@ def project_detect_handler(args: ProjectDetectInput, ctx: ToolExecutionContext) 
             if "python" not in stacks:
                 stacks.append("python")
             try:
-                parsed = tomllib.loads(p.read_text(encoding="utf-8", errors="replace"))
+                parsed = tomllib.loads(_read_manifest_text_safe(p, ctx.approved_roots))
                 proj = parsed.get("project") or {}
                 project_name = project_name or proj.get("name")
                 if proj.get("requires-python"):
@@ -318,7 +328,7 @@ def project_detect_handler(args: ProjectDetectInput, ctx: ToolExecutionContext) 
             if "rust" not in stacks:
                 stacks.append("rust")
             try:
-                parsed = tomllib.loads(p.read_text(encoding="utf-8", errors="replace"))
+                parsed = tomllib.loads(_read_manifest_text_safe(p, ctx.approved_roots))
                 pkg = parsed.get("package") or {}
                 project_name = project_name or pkg.get("name")
             except Exception:  # noqa: BLE001
