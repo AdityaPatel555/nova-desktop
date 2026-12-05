@@ -393,6 +393,15 @@ def test_approval_timeout_malformed_args_verifier_and_crash_recovery(tmp_path: P
     assert d3["invocations"][0]["status"] == "failed"
     assert d3["invocations"][0]["error_code"] == "TASK_INTERRUPTED"
     assert d3["approvals"][0]["status"] == "cancelled"
+
+    # 7. NOVA_APPROVAL_TIMEOUT_SEC configures default approval timeout cleanly
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setenv("NOVA_APPROVAL_TIMEOUT_SEC", "12.5")
+        eng_cfg = AgentEngine(repo=repo, ledger=ledger, provider=_BoundaryScriptProvider(write_script), emit_event=lambda *_a: None)
+        assert eng_cfg._approval_timeout_sec == 12.5
+        mp.setenv("NOVA_APPROVAL_TIMEOUT_SEC", "0.1")
+        eng_clamped = AgentEngine(repo=repo, ledger=ledger, provider=_BoundaryScriptProvider(write_script), emit_event=lambda *_a: None)
+        assert eng_clamped._approval_timeout_sec == 1.0
     db.close()
 
 

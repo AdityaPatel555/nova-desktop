@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import threading
 import time
 import uuid
@@ -146,7 +147,7 @@ class AgentEngine:
         policy: PolicyEngine | None = None,
         use_host_broker: bool = False,
         max_concurrent_tasks: int = 2,
-        approval_timeout_sec: float = 300.0,
+        approval_timeout_sec: float | None = None,
     ) -> None:
         self._repo = repo
         self._ledger = ledger
@@ -156,7 +157,15 @@ class AgentEngine:
         self._policy = policy or PolicyEngine(require_approval_for_writes=True)
         self._use_host_broker = use_host_broker
         self._max_concurrent = max_concurrent_tasks
-        self._approval_timeout_sec = approval_timeout_sec
+        if approval_timeout_sec is None:
+            raw_to = os.getenv("NOVA_APPROVAL_TIMEOUT_SEC", "300.0")
+            try:
+                resolved_to = max(1.0, min(3600.0, float(raw_to)))
+            except ValueError:
+                resolved_to = 300.0
+        else:
+            resolved_to = approval_timeout_sec
+        self._approval_timeout_sec = resolved_to
         self._lock = threading.Lock()
         self._approved_roots: tuple[Path, ...] = ()
         self._emergency_stop = False

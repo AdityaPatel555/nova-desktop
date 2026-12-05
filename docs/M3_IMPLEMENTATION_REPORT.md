@@ -132,9 +132,9 @@ All automated checks below ran cleanly after the PR #1 security audit fixes on r
 | `cargo clippy --all-targets -- -D warnings` | Rust lint across host & integration tests | **PASS** | `0` warnings |
 | `cargo test --lib` (`src/lib.rs`) | Rust IPC parsing + `PermissionBroker` unit tests (incl. `system.open_application` `target_path`, `project.run_tests` guard, trailing-dot/DOS device checks, 8.3/mixed-case NTFS junction denial, and atomic task-bound pending approvals) | **PASS** | **`3/3` passed** (`0.07s`) |
 | `cargo test --test supervisor_integration` | Real Rust ↔ Python M1/M2/M3 broker, approval & live `qwen3.5:9b` E2E | **PASS** | **`5/5` passed** (`40.16s`) |
-| `pnpm tauri build --no-bundle` | Production Windows desktop executable | **PASS** | Built `nova_desktop.exe` (`37.56s` Rust release, `440ms` Vite) |
-| Live WebView2 E2E (`verify_live_m3.ps1`) | Historical M3 UIA + PrintWindow run (`01_m3_tasks_initial.png`–`04_m3_approved_write_done.png`) | **NOT RE-RUN IN AUDIT** | Script/screenshots are not tracked in repo; WebView2 UI interaction was not re-run in this audit pass |
-| Physical Desktop Global Hotkey / Explorer Tray Context Menu | Default interactive Windows desktop hardware input | **NOT TESTED** | Automated runs use isolated agent desktop (unchanged from M1/M2) |
+| `pnpm tauri build --no-bundle` | Production Windows desktop executable | **PASS** | Built `nova_desktop.exe` (`24.39s` Rust release, `450ms` Vite) |
+| Live WebView2 E2E (`scripts/smoke-desktop-m3.ps1`) | Live UIA against compiled `nova_desktop.exe` + local `qwen3.5:9b`: Overview/shortcut status, `Tools (15)`, root guard, normal task, `.env` + out-of-root denial, Approval (`Approve`/`Deny`/`Stop Task`/`10s Expiry`), Emergency Stop + Resume, `Hide to Tray`, crash-kill + restart `TASK_INTERRUPTED` recovery, DPAPI + SQLCipher audit (`tasks=8`, `approvals=4`) | **PASS** | Exit `0`, `0` orphan `python.exe` processes |
+| Physical Desktop Global Hotkey Dispatch & `explorer.exe` System Tray Menu | Interactive `Ctrl+Shift+Space` restore/toggle and `Shell_TrayWnd` tray context menu (`Show / Hide NOVA`, `Restart Intelligence Service`, `Quit NOVA`) | **NOT TESTED** | Automated session runs inside isolated Windows desktop (`exebox-*`), where `explorer.exe` (`Shell_TrayWnd`) and default hardware hotkey routing on the `Default` desktop are unreachable; Overview confirmed `Ctrl+Shift+Space (active)` and `Hide to Tray` hid the window (`IsWindowVisible: True -> False`). |
 
 ---
 
