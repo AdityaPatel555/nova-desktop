@@ -237,6 +237,164 @@ pub struct ModelInspectResponse {
     pub model_info: Option<ModelInspection>,
 }
 
+// --- M3 Autonomous Agent & Tool Execution Types ---
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentBudgetConfig {
+    pub max_steps: Option<u32>,
+    pub max_tool_calls: Option<u32>,
+    pub max_retries: Option<u32>,
+    pub max_runtime_sec: Option<f64>,
+    pub max_tool_output_bytes: Option<u32>,
+    pub max_planning_iterations: Option<u32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ToolMetadata {
+    pub name: String,
+    pub wire_name: String,
+    pub version: String,
+    pub description: String,
+    pub permission_category: String,
+    pub risk_level: String,
+    pub timeout_sec: f64,
+    pub idempotent: bool,
+    pub reversible: bool,
+    pub cancellable: bool,
+    pub input_schema: Value,
+    pub output_schema: Value,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentStepRecord {
+    pub id: String,
+    pub task_id: String,
+    pub step_index: u32,
+    pub title: String,
+    pub status: String,
+    pub detail: Option<String>,
+    pub started_at: Option<String>,
+    pub completed_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ToolInvocationRecord {
+    pub id: String,
+    pub task_id: String,
+    pub step_index: u32,
+    pub tool_name: String,
+    pub sanitized_args: Value,
+    pub category: String,
+    pub risk_level: String,
+    pub reversible: bool,
+    pub permission_decision: String,
+    pub decision_reason: Option<String>,
+    pub approved_by: Option<String>,
+    pub status: String,
+    pub result_summary: Option<String>,
+    pub output_hash: Option<String>,
+    pub error_code: Option<String>,
+    pub error_message: Option<String>,
+    pub started_at: Option<String>,
+    pub completed_at: Option<String>,
+    pub duration_ms: Option<f64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ApprovalRequestRecord {
+    pub id: String,
+    pub task_id: String,
+    pub invocation_id: String,
+    pub tool_name: String,
+    pub target_resource: String,
+    pub reason: String,
+    pub risk_level: String,
+    pub reversible: bool,
+    pub status: String,
+    pub decided_by: Option<String>,
+    pub created_at: String,
+    pub decided_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AuditEventRecord {
+    pub id: String,
+    pub task_id: String,
+    pub event_type: String,
+    pub actor: String,
+    pub summary: String,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentTaskRecord {
+    pub id: String,
+    pub conversation_id: Option<String>,
+    pub objective: String,
+    pub status: String,
+    pub plan: Vec<String>,
+    pub plan_rationale: Option<String>,
+    pub model: String,
+    pub provider: String,
+    pub max_steps: u32,
+    pub max_tool_calls: u32,
+    pub max_runtime_sec: f64,
+    pub step_count: u32,
+    pub tool_call_count: u32,
+    pub approval_required_count: u32,
+    pub started_at: String,
+    pub completed_at: Option<String>,
+    pub updated_at: String,
+    pub summary: Option<String>,
+    pub verification_status: Option<String>,
+    pub verification_summary: Option<String>,
+    pub error_code: Option<String>,
+    pub error_message: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentSubmitResponse {
+    pub accepted: bool,
+    pub task: AgentTaskRecord,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentCancelResponse {
+    pub cancelled: bool,
+    pub task_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentTaskListResponse {
+    pub tasks: Vec<AgentTaskRecord>,
+    pub emergency_stop_active: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentTaskDetailResponse {
+    pub task: AgentTaskRecord,
+    pub steps: Vec<AgentStepRecord>,
+    pub invocations: Vec<ToolInvocationRecord>,
+    pub approvals: Vec<ApprovalRequestRecord>,
+    pub audit_events: Vec<AuditEventRecord>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ToolsListResponse {
+    pub tools: Vec<ToolMetadata>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkspaceRootsResponse {
+    pub roots: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EmergencyStopResponse {
+    pub active: bool,
+    pub cancelled_tasks: Vec<String>,
+}
+
 pub fn check_protocol_version(version: &str) -> Result<(), NovaError> {
     let Some((major_str, minor_str)) = version.split_once('.') else {
         return Err(NovaError::IpcProtocol {

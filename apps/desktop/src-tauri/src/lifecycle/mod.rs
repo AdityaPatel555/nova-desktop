@@ -12,6 +12,7 @@ use crate::ipc::{
     EchoResult, EventEnvelope, HandshakeResult, HealthResult, ShutdownResult, PROTOCOL_VERSION,
 };
 use crate::process_manager::{ProcessCallbacks, PythonProcessHandle, SidecarLaunchConfig};
+use crate::security::{BrokerDecision, PendingApproval, PermissionBroker};
 
 const DEFAULT_IPC_TIMEOUT_MS: u64 = 10_000;
 const HEALTH_POLL_INTERVAL: Duration = Duration::from_secs(15);
@@ -76,6 +77,7 @@ struct Inner {
     recent_events: Mutex<VecDeque<EventEnvelope>>,
     runtime: Mutex<Option<tokio::runtime::Handle>>,
     sink: Arc<dyn SupervisorSink>,
+    broker: Arc<PermissionBroker>,
 }
 
 #[derive(Clone)]
@@ -85,6 +87,22 @@ pub struct Supervisor {
 
 impl Supervisor {
     pub fn new(config: SidecarLaunchConfig, sink: Arc<dyn SupervisorSink>) -> Self {
+        let broker =
+            if let Some((_, data_dir)) = config.env.iter().find(|(k, _)| k == "NOVA_DATA_DIR") {
+                Arc::new(PermissionBroker::new(
+                    std::path::PathBuf::from(data_dir).join("approved_roots.json"),
+                ))
+            } else {
+                Arc::new(PermissionBroker::load_default())
+            };
+        Self::with_broker(config, sink, broker)
+    }
+
+    pub fn with_broker(
+        config: SidecarLaunchConfig,
+        sink: Arc<dyn SupervisorSink>,
+        broker: Arc<PermissionBroker>,
+    ) -> Self {
         Self {
             inner: Arc::new(Inner {
                 config,
@@ -101,8 +119,13 @@ impl Supervisor {
                 recent_events: Mutex::new(VecDeque::with_capacity(MAX_RECENT_EVENTS)),
                 runtime: Mutex::new(None),
                 sink,
+                broker,
             }),
         }
+    }
+
+    pub fn broker(&self) -> &Arc<PermissionBroker> {
+        &self.inner.broker
     }
 
     pub fn snapshot(&self) -> ServiceSnapshot {
@@ -293,9 +316,24 @@ impl Supervisor {
         let inner_evt = Arc::clone(&self.inner);
         let inner_log = Arc::clone(&self.inner);
         let supervisor_for_exit = self.clone();
+        let supervisor_for_auth = self.clone();
 
         let callbacks = ProcessCallbacks {
             on_event: Arc::new(move |evt| {
+                if evt.event == "agent.authorization_requested" {
+                    supervisor_for_auth.handle_authorization_event(&evt);
+                } else if evt.event == "task.approval_resolved" {
+                    if let Some(inv_id) = evt.payload.get("invocation_id").and_then(Value::as_str) {
+                        let _ = supervisor_for_auth.inner.broker.take_pending(inv_id);
+                    }
+                } else if matches!(
+                    evt.event.as_str(),
+                    "task.completed" | "task.failed" | "task.cancelled"
+                ) {
+                    if let Some(tid) = evt.payload.get("task_id").and_then(Value::as_str) {
+                        supervisor_for_auth.inner.broker.clear_task_pending(tid);
+                    }
+                }
                 if evt.event != "conversation.delta" {
                     let mut events = inner_evt
                         .recent_events
@@ -375,7 +413,159 @@ impl Supervisor {
             self.set_state(SupervisorState::Degraded);
         }
 
+        let _ = self.sync_workspace_roots().await;
+        if self.inner.broker.is_emergency_stopped() {
+            let _ = self
+                .call_ipc::<Value>(
+                    "agent.emergency_stop",
+                    json!({ "active": true, "reason": "host_broker_active" }),
+                )
+                .await;
+        }
+
         Ok(())
+    }
+
+    pub async fn sync_workspace_roots(&self) -> Result<Vec<String>, NovaError> {
+        let roots = self.inner.broker.list_roots();
+        let val: crate::ipc::WorkspaceRootsResponse = self
+            .call_ipc("workspace.sync_roots", json!({ "roots": roots }))
+            .await?;
+        Ok(val.roots)
+    }
+
+    fn handle_authorization_event(&self, evt: &EventEnvelope) {
+        let task_id = evt
+            .payload
+            .get("task_id")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        let invocation_id = evt
+            .payload
+            .get("invocation_id")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        let tool_name = evt
+            .payload
+            .get("tool_name")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        let risk_level = evt
+            .payload
+            .get("risk_level")
+            .and_then(Value::as_str)
+            .unwrap_or("high")
+            .to_string();
+
+        if task_id.is_empty() || invocation_id.is_empty() {
+            return;
+        }
+
+        match self
+            .inner
+            .broker
+            .evaluate_authorization_request(&evt.payload)
+        {
+            BrokerDecision::Allow { reason } => {
+                self.dispatch_authorize_async(
+                    task_id,
+                    invocation_id,
+                    "allow".to_string(),
+                    reason,
+                    "rust_broker".to_string(),
+                );
+            }
+            BrokerDecision::Deny { reason } => {
+                self.dispatch_authorize_async(
+                    task_id.clone(),
+                    invocation_id.clone(),
+                    "deny".to_string(),
+                    reason.clone(),
+                    "rust_broker".to_string(),
+                );
+                self.inner.sink.on_event(EventEnvelope {
+                    protocol_version: PROTOCOL_VERSION.to_string(),
+                    event: "agent.permission_denied".to_string(),
+                    sequence: evt.sequence,
+                    correlation_id: evt.correlation_id.clone(),
+                    payload: json!({
+                        "task_id": task_id,
+                        "invocation_id": invocation_id,
+                        "tool_name": tool_name,
+                        "reason": reason,
+                    }),
+                });
+            }
+            BrokerDecision::RequireApproval {
+                reason,
+                target_resource,
+                reversible,
+                execution_details,
+            } => {
+                self.inner.broker.record_pending(PendingApproval {
+                    task_id: task_id.clone(),
+                    invocation_id: invocation_id.clone(),
+                    tool_name: tool_name.clone(),
+                    target_resource: target_resource.clone(),
+                    reason: reason.clone(),
+                    risk_level: risk_level.clone(),
+                    reversible,
+                    execution_details: execution_details.clone(),
+                });
+                self.inner.sink.on_event(EventEnvelope {
+                    protocol_version: PROTOCOL_VERSION.to_string(),
+                    event: "task.awaiting_approval".to_string(),
+                    sequence: evt.sequence,
+                    correlation_id: evt.correlation_id.clone(),
+                    payload: json!({
+                        "task_id": task_id,
+                        "invocation_id": invocation_id,
+                        "tool_name": tool_name,
+                        "target_resource": target_resource,
+                        "reason": reason,
+                        "risk_level": risk_level,
+                        "reversible": reversible,
+                        "execution_details": execution_details,
+                    }),
+                });
+            }
+        }
+    }
+
+    fn dispatch_authorize_async(
+        &self,
+        task_id: String,
+        invocation_id: String,
+        decision: String,
+        reason: String,
+        decided_by: String,
+    ) {
+        let sup = self.clone();
+        let rt_opt = self
+            .inner
+            .runtime
+            .lock()
+            .expect("runtime lock poisoned")
+            .clone();
+        if let Some(rt) = rt_opt {
+            rt.spawn(async move {
+                let _ = sup
+                    .call_ipc::<Value>(
+                        "agent.authorize",
+                        json!({
+                            "task_id": task_id,
+                            "invocation_id": invocation_id,
+                            "decision": decision,
+                            "reason": reason,
+                            "decided_by": decided_by
+                        }),
+                    )
+                    .await;
+            });
+        }
     }
 
     fn handle_process_exit(&self, generation: u64, exit_code: Option<i32>) {

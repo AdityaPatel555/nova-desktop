@@ -4,6 +4,7 @@ pub mod ipc;
 pub mod lifecycle;
 pub mod platform;
 pub mod process_manager;
+pub mod security;
 
 use std::sync::Arc;
 
@@ -15,12 +16,14 @@ use tauri::{
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
 
 use crate::commands::{
-    cancel_conversation_generation, check_service_health, create_conversation, delete_conversation,
+    add_workspace_root, cancel_agent_task, cancel_conversation_generation, check_service_health,
+    create_conversation, delete_conversation, emergency_stop_agent, get_agent_task,
     get_conversation, get_model_settings, get_service_snapshot, get_shortcut_status,
-    hide_main_window, inspect_ollama_model, list_conversations, rename_conversation,
-    restart_intelligence_service, send_echo_message, submit_conversation_message,
-    toggle_or_focus_window_impl, toggle_window_visibility, update_model_settings, AppState,
-    ShortcutStatus,
+    hide_main_window, inspect_ollama_model, list_agent_tasks, list_conversations, list_tools,
+    list_workspace_roots, remove_workspace_root, rename_conversation, resolve_task_approval,
+    restart_intelligence_service, send_echo_message, submit_agent_task,
+    submit_conversation_message, toggle_or_focus_window_impl, toggle_window_visibility,
+    update_model_settings, AppState, ShortcutStatus,
 };
 use crate::ipc::EventEnvelope;
 use crate::lifecycle::{ServiceSnapshot, Supervisor, SupervisorSink};
@@ -173,6 +176,16 @@ pub fn run() {
             get_model_settings,
             update_model_settings,
             inspect_ollama_model,
+            list_workspace_roots,
+            add_workspace_root,
+            remove_workspace_root,
+            list_tools,
+            submit_agent_task,
+            cancel_agent_task,
+            emergency_stop_agent,
+            list_agent_tasks,
+            get_agent_task,
+            resolve_task_approval,
         ])
         .build(tauri::generate_context!())
         .expect("error while building NOVA tauri application");

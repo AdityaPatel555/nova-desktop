@@ -1,0 +1,176 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://nova.local/schemas/ipc-m3-agent-v1.1.json",
+  "title": "NOVA IPC M3 Autonomous Agent & Tool Execution Contracts v1.1",
+  "type": "object",
+  "$defs": {
+    "TaskStatus": {
+      "type": "string",
+      "enum": [
+        "queued",
+        "planning",
+        "awaiting_approval",
+        "executing",
+        "verifying",
+        "completed",
+        "failed",
+        "cancelled"
+      ]
+    },
+    "PermissionCategory": {
+      "type": "string",
+      "enum": ["read_only", "reversible_write", "execution", "sensitive"]
+    },
+    "RiskLevel": {
+      "type": "string",
+      "enum": ["low", "medium", "high", "critical"]
+    },
+    "AgentBudgetConfig": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "max_steps": { "type": "integer", "minimum": 1, "maximum": 20, "default": 8 },
+        "max_tool_calls": { "type": "integer", "minimum": 1, "maximum": 32, "default": 12 },
+        "max_retries": { "type": "integer", "minimum": 0, "maximum": 3, "default": 1 },
+        "max_runtime_sec": { "type": "number", "minimum": 10, "maximum": 600, "default": 180 },
+        "max_tool_output_bytes": { "type": "integer", "minimum": 1024, "maximum": 262144, "default": 32768 },
+        "max_planning_iterations": { "type": "integer", "minimum": 1, "maximum": 20, "default": 10 }
+      }
+    },
+    "ToolMetadata": {
+      "type": "object",
+      "required": ["name", "wire_name", "version", "description", "permission_category", "risk_level", "timeout_sec", "idempotent", "reversible"],
+      "properties": {
+        "name": { "type": "string" },
+        "wire_name": { "type": "string" },
+        "version": { "type": "string" },
+        "description": { "type": "string" },
+        "permission_category": { "$ref": "#/$defs/PermissionCategory" },
+        "risk_level": { "$ref": "#/$defs/RiskLevel" },
+        "timeout_sec": { "type": "number", "minimum": 0.1 },
+        "idempotent": { "type": "boolean" },
+        "reversible": { "type": "boolean" },
+        "cancellable": { "type": "boolean" },
+        "input_schema": { "type": "object" },
+        "output_schema": { "type": "object" }
+      }
+    },
+    "AgentStepRecord": {
+      "type": "object",
+      "required": ["id", "task_id", "step_index", "title", "status"],
+      "properties": {
+        "id": { "type": "string" },
+        "task_id": { "type": "string" },
+        "step_index": { "type": "integer", "minimum": 0 },
+        "title": { "type": "string" },
+        "status": { "type": "string", "enum": ["pending", "in_progress", "awaiting_approval", "completed", "failed", "cancelled", "skipped"] },
+        "detail": { "type": ["string", "null"] },
+        "started_at": { "type": ["string", "null"] },
+        "completed_at": { "type": ["string", "null"] }
+      }
+    },
+    "ToolInvocationRecord": {
+      "type": "object",
+      "required": ["id", "task_id", "step_index", "tool_name", "sanitized_args", "category", "risk_level", "reversible", "permission_decision", "status"],
+      "properties": {
+        "id": { "type": "string" },
+        "task_id": { "type": "string" },
+        "step_index": { "type": "integer", "minimum": 0 },
+        "tool_name": { "type": "string" },
+        "sanitized_args": { "type": "object" },
+        "category": { "$ref": "#/$defs/PermissionCategory" },
+        "risk_level": { "$ref": "#/$defs/RiskLevel" },
+        "reversible": { "type": "boolean" },
+        "permission_decision": { "type": "string", "enum": ["allow", "deny", "approved_by_user", "rejected_by_user", "pending"] },
+        "decision_reason": { "type": ["string", "null"] },
+        "approved_by": { "type": ["string", "null"] },
+        "status": { "type": "string", "enum": ["pending", "awaiting_approval", "running", "completed", "denied", "failed", "cancelled"] },
+        "result_summary": { "type": ["string", "null"] },
+        "output_hash": { "type": ["string", "null"] },
+        "error_code": { "type": ["string", "null"] },
+        "error_message": { "type": ["string", "null"] },
+        "started_at": { "type": ["string", "null"] },
+        "completed_at": { "type": ["string", "null"] },
+        "duration_ms": { "type": ["number", "null"] }
+      }
+    },
+    "ApprovalRequestRecord": {
+      "type": "object",
+      "required": ["id", "task_id", "invocation_id", "tool_name", "target_resource", "reason", "risk_level", "reversible", "status", "created_at"],
+      "properties": {
+        "id": { "type": "string" },
+        "task_id": { "type": "string" },
+        "invocation_id": { "type": "string" },
+        "tool_name": { "type": "string" },
+        "target_resource": { "type": "string" },
+        "reason": { "type": "string" },
+        "risk_level": { "$ref": "#/$defs/RiskLevel" },
+        "reversible": { "type": "boolean" },
+        "status": { "type": "string", "enum": ["pending", "approved", "rejected", "cancelled"] },
+        "decided_by": { "type": ["string", "null"] },
+        "created_at": { "type": "string" },
+        "decided_at": { "type": ["string", "null"] }
+      }
+    },
+    "AgentTaskRecord": {
+      "type": "object",
+      "required": ["id", "objective", "status", "model", "provider", "step_count", "tool_call_count", "started_at", "updated_at"],
+      "properties": {
+        "id": { "type": "string" },
+        "conversation_id": { "type": ["string", "null"] },
+        "objective": { "type": "string" },
+        "status": { "$ref": "#/$defs/TaskStatus" },
+        "plan": { "type": "array", "items": { "type": "string" } },
+        "plan_rationale": { "type": ["string", "null"] },
+        "model": { "type": "string" },
+        "provider": { "type": "string" },
+        "max_steps": { "type": "integer" },
+        "max_tool_calls": { "type": "integer" },
+        "max_runtime_sec": { "type": "number" },
+        "step_count": { "type": "integer" },
+        "tool_call_count": { "type": "integer" },
+        "approval_required_count": { "type": "integer" },
+        "started_at": { "type": "string" },
+        "completed_at": { "type": ["string", "null"] },
+        "updated_at": { "type": "string" },
+        "summary": { "type": ["string", "null"] },
+        "verification_status": { "type": ["string", "null"] },
+        "verification_summary": { "type": ["string", "null"] },
+        "error_code": { "type": ["string", "null"] },
+        "error_message": { "type": ["string", "null"] }
+      }
+    },
+    "AgentSubmitParams": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["objective"],
+      "properties": {
+        "objective": { "type": "string", "minLength": 1, "maxLength": 32768 },
+        "conversation_id": { "type": ["string", "null"] },
+        "thinking_enabled": { "type": ["boolean", "null"] },
+        "budget": { "$ref": "#/$defs/AgentBudgetConfig" },
+        "approved_roots": { "type": ["array", "null"], "items": { "type": "string" } }
+      }
+    },
+    "AgentAuthorizeParams": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["task_id", "invocation_id", "decision"],
+      "properties": {
+        "task_id": { "type": "string", "minLength": 1 },
+        "invocation_id": { "type": "string", "minLength": 1 },
+        "decision": { "type": "string", "enum": ["allow", "deny"] },
+        "reason": { "type": ["string", "null"] },
+        "decided_by": { "type": "string", "default": "rust_broker" }
+      }
+    },
+    "WorkspaceSyncRootsParams": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["roots"],
+      "properties": {
+        "roots": { "type": "array", "items": { "type": "string" } }
+      }
+    }
+  }
+}

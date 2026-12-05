@@ -63,6 +63,7 @@ function createMockHost(
 ): { host: NovaHostApi; emitEvent: (evt: EventEnvelope) => void } {
   let eventCb: ((evt: EventEnvelope) => void) | null = null;
   const convList = [...initialConversations];
+  let mockEmergencyStop = false;
 
   const host: NovaHostApi = {
     getServiceSnapshot: vi.fn().mockResolvedValue(snapshot),
@@ -201,6 +202,118 @@ function createMockHost(
         license_hint: 'Apache-2.0',
       },
     }),
+    listWorkspaceRoots: vi.fn().mockResolvedValue({ roots: ['D:\\dev\\nova'] }),
+    addWorkspaceRoot: vi.fn().mockImplementation(async (path: string) => ({
+      roots: ['D:\\dev\\nova', path],
+    })),
+    removeWorkspaceRoot: vi.fn().mockResolvedValue({ roots: [] }),
+    listTools: vi.fn().mockResolvedValue({
+      tools: [
+        {
+          name: 'file.read',
+          wire_name: 'file_read',
+          version: '1.0.0',
+          description: 'Read approved file',
+          permission_category: 'read_only',
+          risk_level: 'low',
+          timeout_sec: 5,
+          idempotent: true,
+          reversible: true,
+          cancellable: true,
+          input_schema: {},
+          output_schema: {},
+        },
+      ],
+    }),
+    submitAgentTask: vi.fn().mockImplementation(async ({ objective }: { objective: string }) => ({
+      accepted: true,
+      task: {
+        id: 'task_m3_1',
+        conversation_id: null,
+        objective,
+        status: 'executing',
+        plan: ['Search README', 'Read README'],
+        plan_rationale: 'Inspect approved workspace',
+        model: 'qwen3.5:9b',
+        provider: 'ollama',
+        max_steps: 8,
+        max_tool_calls: 12,
+        max_runtime_sec: 180,
+        step_count: 1,
+        tool_call_count: 0,
+        approval_required_count: 0,
+        started_at: '2026-12-02T10:00:00Z',
+        updated_at: '2026-12-02T10:00:00Z',
+      },
+    })),
+    cancelAgentTask: vi.fn().mockResolvedValue({ cancelled: true, task_id: 'task_m3_1' }),
+    emergencyStopAgent: vi.fn().mockImplementation(async (active: boolean) => {
+      mockEmergencyStop = active;
+      return {
+        active,
+        cancelled_tasks: active ? ['task_m3_1'] : [],
+      };
+    }),
+    listAgentTasks: vi.fn().mockImplementation(async () => ({
+      tasks: [],
+      emergency_stop_active: mockEmergencyStop,
+    })),
+    getAgentTask: vi.fn().mockResolvedValue({
+      task: {
+        id: 'task_m3_1',
+        conversation_id: null,
+        objective: 'Find README and summarize',
+        status: 'executing',
+        plan: ['Search README', 'Read README'],
+        plan_rationale: 'Inspect approved workspace',
+        model: 'qwen3.5:9b',
+        provider: 'ollama',
+        max_steps: 8,
+        max_tool_calls: 12,
+        max_runtime_sec: 180,
+        step_count: 1,
+        tool_call_count: 1,
+        approval_required_count: 0,
+        started_at: '2026-12-02T10:00:00Z',
+        updated_at: '2026-12-02T10:00:00Z',
+      },
+      steps: [
+        {
+          id: 'step_1',
+          task_id: 'task_m3_1',
+          step_index: 0,
+          title: 'Search README',
+          status: 'completed',
+          detail: 'Found README.md',
+        },
+        {
+          id: 'step_2',
+          task_id: 'task_m3_1',
+          step_index: 1,
+          title: 'Read README',
+          status: 'in_progress',
+        },
+      ],
+      invocations: [
+        {
+          id: 'inv_1',
+          task_id: 'task_m3_1',
+          step_index: 0,
+          tool_name: 'workspace.search_files',
+          sanitized_args: { query: 'README' },
+          category: 'read_only',
+          risk_level: 'low',
+          reversible: true,
+          permission_decision: 'allow',
+          status: 'completed',
+          result_summary: 'Found README.md',
+          duration_ms: 4.5,
+        },
+      ],
+      approvals: [],
+      audit_events: [],
+    }),
+    resolveTaskApproval: vi.fn().mockResolvedValue({ resolved: true, invocation_id: 'inv_2' }),
     onServiceStatus: vi.fn().mockResolvedValue(() => {}),
     onServiceEvent: vi.fn().mockImplementation(async (cb) => {
       eventCb = cb;
@@ -356,9 +469,9 @@ describe('NOVA M2 Desktop Shell', () => {
       expect(screen.getByText(/Echo response: Echoed: test/i)).toBeInTheDocument();
     });
 
-    // Placeholder tabs
+    // M3 Tasks tab & M5/M6 placeholder tabs
     fireEvent.click(screen.getByRole('button', { name: 'Tasks' }));
-    expect(screen.getByText(/Tasks & Operator Execution/i)).toBeInTheDocument();
+    expect(screen.getByText(/Autonomous Agent Execution/i)).toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: 'Memory' }));
     expect(screen.getByText(/Encrypted Local Memory/i)).toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: 'Skills' }));
@@ -521,5 +634,223 @@ describe('NOVA M2 Desktop Shell', () => {
     // CompactPanel displays fallback status/error text rather than blank area
     fireEvent.click(screen.getByRole('button', { name: /Compact Orb Panel/i }));
     expect(screen.getAllByText('Ollama daemon offline').length).toBeGreaterThanOrEqual(1);
+  });
+
+  it('runs autonomous tasks with plan timeline, Working/Thinking Orb states, Approval UI, and Emergency Stop', async () => {
+    const { host, emitEvent } = createMockHost(makeSnapshot());
+    render(<App host={host} />);
+
+    fireEvent.click(screen.getByRole('button', { name: 'Tasks' }));
+    await waitFor(() => {
+      expect(screen.getByText(/Approved Workspaces/i)).toBeInTheDocument();
+    });
+    expect(screen.getByText('D:\\dev\\nova')).toBeInTheDocument();
+
+    // Add an extra workspace root
+    fireEvent.change(screen.getByLabelText('Workspace root path'), {
+      target: { value: 'D:\\dev\\notes' },
+    });
+    fireEvent.submit(screen.getByLabelText('Workspace root path').closest('form')!);
+    await waitFor(() => {
+      expect(host.addWorkspaceRoot).toHaveBeenCalledWith('D:\\dev\\notes');
+    });
+
+    // Submit autonomous task -> transitions Orb to Working while executing
+    fireEvent.change(screen.getByLabelText('Autonomous task objective'), {
+      target: { value: 'Find README and summarize' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: /Run Task/i }));
+    await waitFor(() => {
+      expect(screen.getByText('Search README')).toBeInTheDocument();
+    });
+    expect(screen.getByText('workspace.search_files')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /NOVA orb state: Working/i })).toBeInTheDocument();
+
+    // Stop Task button triggers cancellation
+    fireEvent.click(screen.getByRole('button', { name: /Stop Task/i }));
+    expect(host.cancelAgentTask).toHaveBeenCalledWith('task_m3_1');
+
+    // Emit approval prompt -> dialog renders details and Approve forwards resolveTaskApproval
+    act(() => {
+      emitEvent({
+        protocol_version: '1.1',
+        event: 'task.awaiting_approval',
+        sequence: 10,
+        correlation_id: 'r_m3',
+        payload: {
+          task_id: 'task_m3_1',
+          invocation_id: 'inv_2',
+          tool_name: 'file.write',
+          target_resource: 'notes.txt',
+          reason: 'Host broker requires explicit user approval for file.write.',
+          risk_level: 'medium',
+          reversible: true,
+        },
+      });
+    });
+
+    await waitFor(() => {
+      expect(screen.getByRole('dialog', { name: /Tool execution approval required/i })).toBeInTheDocument();
+    });
+    expect(screen.getByText('notes.txt')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /NOVA orb state: Thinking/i })).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Approve' }));
+    await waitFor(() => {
+      expect(host.resolveTaskApproval).toHaveBeenCalledWith({
+        taskId: 'task_m3_1',
+        invocationId: 'inv_2',
+        approved: true,
+      });
+    });
+
+    // Emit completion event with updated getAgentTask response
+    (host.getAgentTask as ReturnType<typeof vi.fn>).mockResolvedValueOnce({
+      task: {
+        id: 'task_m3_1',
+        conversation_id: null,
+        objective: 'Find README and summarize',
+        status: 'completed',
+        plan: ['Search README', 'Read README'],
+        model: 'qwen3.5:9b',
+        provider: 'ollama',
+        max_steps: 8,
+        max_tool_calls: 12,
+        max_runtime_sec: 180,
+        step_count: 2,
+        tool_call_count: 1,
+        approval_required_count: 1,
+        started_at: '2026-12-02T10:00:00Z',
+        updated_at: '2026-12-02T10:00:05Z',
+        summary: 'NOVA architecture verified cleanly.',
+        verification_status: 'verified',
+        verification_summary: 'Verified workspace.search_files: completed',
+      },
+      steps: [],
+      invocations: [],
+      approvals: [],
+      audit_events: [],
+    });
+
+    act(() => {
+      emitEvent({
+        protocol_version: '1.1',
+        event: 'task.completed',
+        sequence: 11,
+        correlation_id: 'r_m3',
+        payload: { task_id: 'task_m3_1' },
+      });
+    });
+
+    await waitFor(() => {
+      expect(screen.getByText('NOVA architecture verified cleanly.')).toBeInTheDocument();
+    });
+    expect(screen.getByRole('button', { name: /NOVA orb state: Idle/i })).toBeInTheDocument();
+
+    // Emergency Stop toggles cleanly and disables Run Task
+    fireEvent.click(screen.getByRole('button', { name: /Emergency Stop/i }));
+    await waitFor(() => {
+      expect(host.emergencyStopAgent).toHaveBeenCalledWith(true);
+      expect(screen.getByRole('button', { name: /Resume Agent/i })).toBeInTheDocument();
+    });
+  });
+
+  it('renders project-controlled code warning, executable provenance, command, and directory for project.run_tests approvals', async () => {
+    const { host, emitEvent } = createMockHost(makeSnapshot());
+    render(<App host={host} />);
+
+    fireEvent.click(screen.getByRole('button', { name: 'Tasks' }));
+    await waitFor(() => {
+      expect(screen.getByText(/Autonomous Agent Execution/i)).toBeInTheDocument();
+    });
+
+    act(() => {
+      emitEvent({
+        protocol_version: '1.1',
+        event: 'task.awaiting_approval',
+        sequence: 20,
+        correlation_id: 'r_proj_test',
+        payload: {
+          task_id: 'task_test_run',
+          invocation_id: 'inv_proj_test',
+          tool_name: 'project.run_tests',
+          target_resource: 'pytest in .',
+          reason:
+            "Running 'pytest' tests executes project-controlled code inside 'D:\\dev\\nova' via 'D:\\dev\\nova\\.venv\\Scripts\\python.exe -m pytest -q'.",
+          risk_level: 'high',
+          reversible: true,
+          execution_details: {
+            executes_project_code: true,
+            warning:
+              'Running this test suite executes project-controlled test scripts and code inside the target workspace directory.',
+            profile: 'pytest',
+            project_dir: 'D:\\dev\\nova\\apps\\intelligence',
+            executable: 'D:\\dev\\nova\\apps\\intelligence\\.venv\\Scripts\\python.exe',
+            command: 'D:\\dev\\nova\\apps\\intelligence\\.venv\\Scripts\\python.exe -m pytest -q',
+            executable_origin: 'nova_runtime_managed',
+            env_keys: ['PATH', 'SYSTEMROOT', 'TEMP'],
+          },
+        },
+      });
+    });
+
+    await waitFor(() => {
+      expect(screen.getByText('Executes Project-Controlled Code')).toBeInTheDocument();
+    });
+    expect(screen.getByText('task_test_run')).toBeInTheDocument();
+    expect(screen.getByText('pytest')).toBeInTheDocument();
+    expect(screen.getByText('D:\\dev\\nova\\apps\\intelligence')).toBeInTheDocument();
+    expect(screen.getByText(/nova_runtime_managed/)).toBeInTheDocument();
+    expect(
+      screen.getByText('D:\\dev\\nova\\apps\\intelligence\\.venv\\Scripts\\python.exe -m pytest -q'),
+    ).toBeInTheDocument();
+    expect(screen.getByText('PATH, SYSTEMROOT, TEMP')).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Deny' }));
+    await waitFor(() => {
+      expect(host.resolveTaskApproval).toHaveBeenCalledWith({
+        taskId: 'task_test_run',
+        invocationId: 'inv_proj_test',
+        approved: false,
+      });
+    });
+
+    // Expired/cancelled approval via task.approval_resolved clears stale dialog cleanly
+    act(() => {
+      emitEvent({
+        protocol_version: '1.1',
+        event: 'task.awaiting_approval',
+        sequence: 21,
+        correlation_id: 'r_exp',
+        payload: {
+          task_id: 'task_expired',
+          invocation_id: 'inv_expired',
+          tool_name: 'file.write',
+          target_resource: 'stale.txt',
+          reason: 'Needs approval',
+          risk_level: 'medium',
+          reversible: true,
+        },
+      });
+    });
+    await waitFor(() => {
+      expect(screen.getByText('stale.txt')).toBeInTheDocument();
+    });
+    act(() => {
+      emitEvent({
+        protocol_version: '1.1',
+        event: 'task.approval_resolved',
+        sequence: 22,
+        correlation_id: 'r_exp',
+        payload: {
+          task_id: 'task_expired',
+          invocation_id: 'inv_expired',
+          status: 'expired',
+        },
+      });
+    });
+    await waitFor(() => {
+      expect(screen.queryByRole('dialog', { name: /Tool execution approval required/i })).not.toBeInTheDocument();
+    });
   });
 });

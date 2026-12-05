@@ -36,6 +36,15 @@ class ErrorCode:
     CONVERSATION_BUSY = "CONVERSATION_BUSY"
     DATABASE_UNAVAILABLE = "DATABASE_UNAVAILABLE"
     ENCRYPTION_KEY_ERROR = "ENCRYPTION_KEY_ERROR"
+    TOOL_NOT_FOUND = "TOOL_NOT_FOUND"
+    TOOL_VALIDATION_ERROR = "TOOL_VALIDATION_ERROR"
+    PERMISSION_DENIED = "PERMISSION_DENIED"
+    WORKSPACE_BOUNDARY_ERROR = "WORKSPACE_BOUNDARY_ERROR"
+    TASK_NOT_FOUND = "TASK_NOT_FOUND"
+    TASK_BUSY = "TASK_BUSY"
+    EMERGENCY_STOP_ACTIVE = "EMERGENCY_STOP_ACTIVE"
+    BUDGET_EXCEEDED = "BUDGET_EXCEEDED"
+    APPROVAL_REJECTED = "APPROVAL_REJECTED"
 
 
 class StrictModel(BaseModel):
@@ -246,3 +255,193 @@ class SettingsUpdateParams(StrictModel):
 
 class ModelsInspectParams(StrictModel):
     model: str | None = Field(default=None, min_length=1, max_length=128)
+
+
+# --- M3 Autonomous Agent, Tool Registry & Permission Broker Models ---
+
+TaskStatus = Literal[
+    "queued",
+    "planning",
+    "awaiting_approval",
+    "executing",
+    "verifying",
+    "completed",
+    "failed",
+    "cancelled",
+]
+
+PermissionCategory = Literal["read_only", "reversible_write", "execution", "sensitive"]
+RiskLevel = Literal["low", "medium", "high", "critical"]
+
+
+class AgentBudgetConfig(StrictModel):
+    max_steps: int = Field(default=8, ge=1, le=20)
+    max_tool_calls: int = Field(default=12, ge=1, le=32)
+    max_retries: int = Field(default=1, ge=0, le=3)
+    max_runtime_sec: float = Field(default=180.0, ge=10.0, le=600.0)
+    max_tool_output_bytes: int = Field(default=32_768, ge=1024, le=262_144)
+    max_planning_iterations: int = Field(default=10, ge=1, le=20)
+
+
+class ToolMetadata(BaseModel):
+    name: str
+    wire_name: str
+    version: str = "1.0.0"
+    description: str
+    permission_category: PermissionCategory
+    risk_level: RiskLevel
+    timeout_sec: float
+    idempotent: bool
+    reversible: bool
+    cancellable: bool = False
+    input_schema: dict[str, Any]
+    output_schema: dict[str, Any]
+
+
+class AgentStepRecord(BaseModel):
+    id: str
+    task_id: str
+    step_index: int
+    title: str
+    status: Literal[
+        "pending",
+        "in_progress",
+        "awaiting_approval",
+        "completed",
+        "failed",
+        "cancelled",
+        "skipped",
+    ]
+    detail: str | None = None
+    started_at: str | None = None
+    completed_at: str | None = None
+
+
+class ToolInvocationRecord(BaseModel):
+    id: str
+    task_id: str
+    step_index: int
+    tool_name: str
+    sanitized_args: dict[str, Any] = Field(default_factory=dict)
+    category: PermissionCategory
+    risk_level: RiskLevel
+    reversible: bool
+    permission_decision: Literal[
+        "allow",
+        "deny",
+        "approved_by_user",
+        "rejected_by_user",
+        "pending",
+    ]
+    decision_reason: str | None = None
+    approved_by: str | None = None
+    status: Literal[
+        "pending",
+        "awaiting_approval",
+        "running",
+        "completed",
+        "denied",
+        "failed",
+        "cancelled",
+    ]
+    result_summary: str | None = None
+    output_hash: str | None = None
+    error_code: str | None = None
+    error_message: str | None = None
+    started_at: str | None = None
+    completed_at: str | None = None
+    duration_ms: float | None = None
+
+
+class ApprovalRequestRecord(BaseModel):
+    id: str
+    task_id: str
+    invocation_id: str
+    tool_name: str
+    target_resource: str
+    reason: str
+    risk_level: RiskLevel
+    reversible: bool
+    status: Literal["pending", "approved", "rejected", "cancelled"]
+    decided_by: str | None = None
+    created_at: str
+    decided_at: str | None = None
+
+
+class AuditEventRecord(BaseModel):
+    id: str
+    task_id: str
+    event_type: str
+    actor: str
+    summary: str
+    created_at: str
+
+
+class AgentTaskRecord(BaseModel):
+    id: str
+    conversation_id: str | None = None
+    objective: str
+    status: TaskStatus
+    plan: list[str] = Field(default_factory=list)
+    plan_rationale: str | None = None
+    model: str
+    provider: str
+    max_steps: int = 8
+    max_tool_calls: int = 12
+    max_runtime_sec: float = 180.0
+    step_count: int = 0
+    tool_call_count: int = 0
+    approval_required_count: int = 0
+    started_at: str
+    completed_at: str | None = None
+    updated_at: str
+    summary: str | None = None
+    verification_status: str | None = None
+    verification_summary: str | None = None
+    error_code: str | None = None
+    error_message: str | None = None
+
+
+class AgentSubmitParams(StrictModel):
+    objective: str = Field(min_length=1, max_length=32_768)
+    conversation_id: str | None = Field(default=None, min_length=1, max_length=128)
+    thinking_enabled: bool | None = None
+    budget: AgentBudgetConfig = Field(default_factory=AgentBudgetConfig)
+    approved_roots: list[str] | None = None
+
+    @field_validator("objective")
+    @classmethod
+    def validate_objective_non_blank(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("Task objective cannot be blank.")
+        return value.strip()
+
+
+class AgentCancelParams(StrictModel):
+    task_id: str = Field(min_length=1, max_length=128)
+    reason: str = Field(default="user_cancelled", max_length=256)
+
+
+class AgentGetParams(StrictModel):
+    task_id: str = Field(min_length=1, max_length=128)
+
+
+class AgentListParams(StrictModel):
+    limit: int = Field(default=50, ge=1, le=200)
+
+
+class AgentAuthorizeParams(StrictModel):
+    task_id: str = Field(min_length=1, max_length=128)
+    invocation_id: str = Field(min_length=1, max_length=128)
+    decision: Literal["allow", "deny"]
+    reason: str | None = Field(default=None, max_length=512)
+    decided_by: str = Field(default="rust_broker", min_length=1, max_length=64)
+
+
+class AgentEmergencyStopParams(StrictModel):
+    active: bool = True
+    reason: str = Field(default="emergency_stop", max_length=256)
+
+
+class WorkspaceSyncRootsParams(StrictModel):
+    roots: list[str] = Field(default_factory=list, max_length=64)

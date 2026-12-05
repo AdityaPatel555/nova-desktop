@@ -25,6 +25,16 @@
   - `CONVERSATION_BUSY`: A generation session is already active for the conversation.
   - `DATABASE_UNAVAILABLE`: Encrypted database failed to open or migrate.
   - `ENCRYPTION_KEY_ERROR`: DPAPI key retrieval/decryption or SQLCipher `PRAGMA key` verification failed.
+- M3 codes:
+  - `TOOL_NOT_FOUND`: Requested tool is not registered in NOVA's typed tool registry.
+  - `TOOL_VALIDATION_ERROR`: Model-proposed or caller arguments failed schema validation.
+  - `PERMISSION_DENIED`: Host Permission Broker or Python policy denied execution.
+  - `WORKSPACE_BOUNDARY_ERROR`: Target path falls outside approved workspace roots or violates traversal/symlink/reparse safety.
+  - `TASK_NOT_FOUND`: Requested agent task ID does not exist.
+  - `TASK_BUSY`: Maximum concurrent autonomous task capacity reached or task already active.
+  - `EMERGENCY_STOP_ACTIVE`: Emergency stop is active; new tool/task executions are blocked until cleared.
+  - `BUDGET_EXCEEDED`: Agent exceeded configured step, tool-call, retry, planning, output, or runtime budget.
+  - `APPROVAL_REJECTED`: Required user approval was rejected or cancelled.
 
 ## 3. M1 + M2 Methods
 
@@ -46,7 +56,18 @@
 - `settings.update`: Validate and persist updated model preferences (model, host, context_length, keep_alive, temperature, thinking_enabled, system_prompt).
 - `models.inspect`: Query Ollama `/api/tags` and `/api/show` for installed models and model capabilities (`thinking`, `tools`, `vision`, `context_length`, `quantization_level`).
 
-## 4. M1 + M2 Events
+### Autonomous Agent & Tool Execution (M3)
+- `agent.submit`: Create a persisted agent task with objective and budget configuration, start bounded planning/execution in a background worker, and return `{ accepted, task }` immediately.
+- `agent.cancel`: Cancel a running or approval-waiting agent task (`task_id`) immediately.
+- `agent.get`: Fetch full task record, steps, tool invocations, approval requests, and audit events.
+- `agent.list`: List persisted agent tasks ordered by newest first.
+- `agent.authorize`: Host Permission Broker decision (`allow` or `deny`, reason, decided_by) resolving an active `agent.authorization_requested` gate.
+- `agent.emergency_stop`: Immediately engage or clear emergency stop (`active: bool`), cancelling active tasks when engaged and blocking new tool calls until cleared.
+- `tools.list`: Return registered M3 tool schemas, permission categories, risk levels, reversibility, timeouts, and versions.
+- `workspace.sync_roots`: Host-authoritative synchronization of approved workspace root paths (`roots: string[]`). Never callable directly by models.
+- `workspace.get_roots`: Return currently active canonical approved workspace roots.
+
+## 4. M1 + M2 + M3 Events
 
 - M1 events: `service.ready`, `service.health_changed`, `service.shutting_down`, `agent.event`.
 - M2 streaming events (all include `session_id`, `conversation_id`, `message_id`):
@@ -55,3 +76,15 @@
   - `conversation.completed`: Generation succeeded (`content`, `status: "completed"`, token counts and timing metadata when provided by Ollama).
   - `conversation.cancelled`: Generation stopped by user/shutdown (`partial_content`, `status: "cancelled"`).
   - `conversation.failed`: Generation failed or stream interrupted (`partial_content`, `status: "failed" | "incomplete"`, `error_code`, `error_message`, `retryable`).
+- M3 agent execution events (all include `task_id` and JSON Schema see `json-schema/m3-agent.schema.json`):
+  - `task.created`: Task persisted in `queued` state.
+  - `task.plan_ready`: Bounded execution plan steps created (`plan`, `rationale`).
+  - `task.progress`: Task state or step/tool status transition (`status`, `step_count`, `tool_call_count`, `current_step`, `tool_invocation`).
+  - `agent.authorization_requested`: Python proposes a validated tool invocation (`invocation_id`, `tool_name`, `sanitized_args`, `category`, `risk_level`, `reversible`, `target_resource`, optional `reason` and `execution_details`) for Rust Host Permission Broker evaluation.
+  - `agent.permission_denied`: Host Permission Broker immediately denied an unauthorized operation (`task_id`, `invocation_id`, `tool_name`, `reason`).
+  - `task.awaiting_approval`: Rust Permission Broker deferred an operation for explicit user approval (`invocation_id`, `tool_name`, `target_resource`, `reason`, `risk_level`, `reversible`, optional `execution_details`).
+  - `task.approval_resolved`: Pending approval timed out or was cancelled before decision (`invocation_id`, `status: "expired" | "cancelled"`).
+  - `task.completed`: Task verified and completed (`summary`, `verification_status`, `verification_summary`).
+  - `task.failed`: Task terminated due to error, budget, or verification failure (`error_code`, `error_message`).
+  - `task.cancelled`: Task cancelled by user, approval rejection, or emergency stop.
+  - `agent.emergency_stopped`: Emergency stop state changed (`active`, `cancelled_tasks`).

@@ -57,11 +57,17 @@ class ChatMessage:
     role: Literal["system", "user", "assistant", "tool"]
     content: str
     tool_calls: list[dict[str, Any]] | None = None
+    tool_name: str | None = None
+    tool_call_id: str | None = None
 
     def to_ollama_dict(self) -> dict[str, Any]:
         data: dict[str, Any] = {"role": self.role, "content": self.content}
         if self.tool_calls:
             data["tool_calls"] = self.tool_calls
+        if self.tool_name:
+            data["tool_name"] = self.tool_name
+        if self.tool_call_id:
+            data["tool_call_id"] = self.tool_call_id
         return data
 
 
@@ -75,6 +81,8 @@ class ChatRequest:
     temperature: float = 0.7
     thinking_enabled: bool = False
     tools: list[dict[str, Any]] | None = None
+    format_schema: dict[str, Any] | str | None = None
+    max_tokens: int | None = None
     timeout_sec: float = 60.0
 
 

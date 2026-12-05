@@ -203,3 +203,182 @@ export interface ModelInspectResponse {
   ollama: OllamaStatus;
   model_info: ModelInspection | null;
 }
+
+// --- M3 Autonomous Agent, Tool Registry & Permission Broker Types ---
+
+export type TaskStatus =
+  | 'queued'
+  | 'planning'
+  | 'awaiting_approval'
+  | 'executing'
+  | 'verifying'
+  | 'completed'
+  | 'failed'
+  | 'cancelled';
+
+export type PermissionCategory = 'read_only' | 'reversible_write' | 'execution' | 'sensitive';
+export type RiskLevel = 'low' | 'medium' | 'high' | 'critical';
+
+export interface AgentBudgetConfig {
+  max_steps?: number;
+  max_tool_calls?: number;
+  max_retries?: number;
+  max_runtime_sec?: number;
+  max_tool_output_bytes?: number;
+  max_planning_iterations?: number;
+}
+
+export interface ToolMetadata {
+  name: string;
+  wire_name: string;
+  version: string;
+  description: string;
+  permission_category: PermissionCategory;
+  risk_level: RiskLevel;
+  timeout_sec: number;
+  idempotent: boolean;
+  reversible: boolean;
+  cancellable: boolean;
+  input_schema: Record<string, unknown>;
+  output_schema: Record<string, unknown>;
+}
+
+export interface AgentStepRecord {
+  id: string;
+  task_id: string;
+  step_index: number;
+  title: string;
+  status: 'pending' | 'in_progress' | 'awaiting_approval' | 'completed' | 'failed' | 'cancelled' | 'skipped';
+  detail?: string | null;
+  started_at?: string | null;
+  completed_at?: string | null;
+}
+
+export interface ToolInvocationRecord {
+  id: string;
+  task_id: string;
+  step_index: number;
+  tool_name: string;
+  sanitized_args: Record<string, unknown>;
+  category: PermissionCategory;
+  risk_level: RiskLevel;
+  reversible: boolean;
+  permission_decision: 'allow' | 'deny' | 'approved_by_user' | 'rejected_by_user' | 'pending';
+  decision_reason?: string | null;
+  approved_by?: string | null;
+  status: 'pending' | 'awaiting_approval' | 'running' | 'completed' | 'denied' | 'failed' | 'cancelled';
+  result_summary?: string | null;
+  output_hash?: string | null;
+  error_code?: string | null;
+  error_message?: string | null;
+  started_at?: string | null;
+  completed_at?: string | null;
+  duration_ms?: number | null;
+}
+
+export interface ApprovalRequestRecord {
+  id: string;
+  task_id: string;
+  invocation_id: string;
+  tool_name: string;
+  target_resource: string;
+  reason: string;
+  risk_level: RiskLevel;
+  reversible: boolean;
+  status: 'pending' | 'approved' | 'rejected' | 'cancelled';
+  decided_by?: string | null;
+  created_at: string;
+  decided_at?: string | null;
+}
+
+export interface AuditEventRecord {
+  id: string;
+  task_id: string;
+  event_type: string;
+  actor: string;
+  summary: string;
+  created_at: string;
+}
+
+export interface AgentTaskRecord {
+  id: string;
+  conversation_id?: string | null;
+  objective: string;
+  status: TaskStatus;
+  plan: string[];
+  plan_rationale?: string | null;
+  model: string;
+  provider: string;
+  max_steps: number;
+  max_tool_calls: number;
+  max_runtime_sec: number;
+  step_count: number;
+  tool_call_count: number;
+  approval_required_count: number;
+  started_at: string;
+  completed_at?: string | null;
+  updated_at: string;
+  summary?: string | null;
+  verification_status?: string | null;
+  verification_summary?: string | null;
+  error_code?: string | null;
+  error_message?: string | null;
+}
+
+export interface AgentSubmitResponse {
+  accepted: boolean;
+  task: AgentTaskRecord;
+}
+
+export interface AgentCancelResponse {
+  cancelled: boolean;
+  task_id: string;
+}
+
+export interface AgentTaskListResponse {
+  tasks: AgentTaskRecord[];
+  emergency_stop_active: boolean;
+}
+
+export interface AgentTaskDetailResponse {
+  task: AgentTaskRecord;
+  steps: AgentStepRecord[];
+  invocations: ToolInvocationRecord[];
+  approvals: ApprovalRequestRecord[];
+  audit_events: AuditEventRecord[];
+}
+
+export interface ToolsListResponse {
+  tools: ToolMetadata[];
+}
+
+export interface WorkspaceRootsResponse {
+  roots: string[];
+}
+
+export interface EmergencyStopResponse {
+  active: boolean;
+  cancelled_tasks: string[];
+}
+
+export interface ApprovalExecutionDetails {
+  executes_project_code?: boolean;
+  warning?: string;
+  profile?: string;
+  project_dir?: string;
+  executable?: string;
+  command?: string;
+  executable_origin?: string;
+  env_keys?: string[];
+}
+
+export interface PendingApprovalPrompt {
+  task_id: string;
+  invocation_id: string;
+  tool_name: string;
+  target_resource: string;
+  reason: string;
+  risk_level: RiskLevel | string;
+  reversible: boolean;
+  execution_details?: ApprovalExecutionDetails | null;
+}

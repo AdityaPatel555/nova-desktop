@@ -17,8 +17,12 @@ import { PlaceholderSection } from '@/features/dashboard/PlaceholderSection';
 import { CompactPanel } from '@/features/orb/CompactPanel';
 import { NovaOrb } from '@/features/orb/NovaOrb';
 import { SettingsPanel } from '@/features/settings/SettingsPanel';
+import { ApprovalCard } from '@/features/tasks/ApprovalCard';
+import { TasksPanel } from '@/features/tasks/TasksPanel';
 import { formatCommandError, isTauriRuntime, novaHost, type NovaHostApi } from '@/lib/tauri';
 import type {
+  AgentTaskDetailResponse,
+  AgentTaskRecord,
   ConversationSummary,
   DashboardSection,
   EchoResult,
@@ -27,10 +31,12 @@ import type {
   ModelSettings,
   OllamaStatus,
   OrbState,
+  PendingApprovalPrompt,
   ServiceSnapshot,
   SettingsPatch,
   ShellMode,
   ShortcutStatus,
+  ToolMetadata,
 } from '@/types/nova';
 
 export interface AppProps {
@@ -75,8 +81,20 @@ export function App({ host = novaHost }: AppProps) {
   const [inspectingModel, setInspectingModel] = useState(false);
   const [settingsError, setSettingsError] = useState<string | null>(null);
 
+  // M3 Autonomous Agent, Tool Registry & Permission Broker state
+  const [tasks, setTasks] = useState<AgentTaskRecord[]>([]);
+  const [activeTaskDetail, setActiveTaskDetail] = useState<AgentTaskDetailResponse | null>(null);
+  const [workspaceRoots, setWorkspaceRoots] = useState<string[]>([]);
+  const [tools, setTools] = useState<ToolMetadata[]>([]);
+  const [pendingApproval, setPendingApproval] = useState<PendingApprovalPrompt | null>(null);
+  const [emergencyStopActive, setEmergencyStopActive] = useState(false);
+  const [submittingTask, setSubmittingTask] = useState(false);
+  const [resolvingApproval, setResolvingApproval] = useState(false);
+  const [taskError, setTaskError] = useState<string | null>(null);
+
   const activeSessionRef = useRef<string | null>(null);
   const activeConvIdRef = useRef<string | null>(null);
+  const activeTaskIdRef = useRef<string | null>(null);
   const loadedOnceRef = useRef(false);
   const searchQueryRef = useRef('');
   searchQueryRef.current = searchQuery;
@@ -113,6 +131,30 @@ export function App({ host = novaHost }: AppProps) {
     [host],
   );
 
+  const refreshTasks = useCallback(async () => {
+    try {
+      const res = await host.listAgentTasks(50);
+      setTasks(res.tasks);
+      setEmergencyStopActive(res.emergency_stop_active);
+      return res.tasks;
+    } catch {
+      return [];
+    }
+  }, [host]);
+
+  const loadTaskDetail = useCallback(
+    async (taskId: string) => {
+      try {
+        const detail = await host.getAgentTask(taskId);
+        activeTaskIdRef.current = detail.task.id;
+        setActiveTaskDetail(detail);
+      } catch (err) {
+        setTaskError(formatCommandError(err));
+      }
+    },
+    [host],
+  );
+
   const loadInitialM2Data = useCallback(async () => {
     try {
       const convPromise = host.listConversations(100).then(async (convListRes) => {
@@ -126,11 +168,20 @@ export function App({ host = novaHost }: AppProps) {
         setOllamaStatus(settingsRes.ollama);
         setThinkingEnabled(settingsRes.settings.thinking_enabled);
       });
-      await Promise.all([convPromise, settingsPromise]);
+      const agentPromise = Promise.all([
+        host.listWorkspaceRoots().then((r) => setWorkspaceRoots(r.roots)).catch(() => {}),
+        host.listTools().then((t) => setTools(t.tools)).catch(() => {}),
+        refreshTasks().then(async (taskList) => {
+          if (taskList.length > 0 && !activeTaskIdRef.current) {
+            await loadTaskDetail(taskList[0].id);
+          }
+        }),
+      ]);
+      await Promise.all([convPromise, settingsPromise, agentPromise]);
     } catch (err) {
       setChatError(formatCommandError(err));
     }
-  }, [host, loadConversationDetail]);
+  }, [host, loadConversationDetail, loadTaskDetail, refreshTasks]);
 
   useEffect(() => {
     if (!runningInTauri) return;
@@ -171,6 +222,93 @@ export function App({ host = novaHost }: AppProps) {
 
       const u2 = await host.onServiceEvent((evt) => {
         if (!active) return;
+
+        if (evt.event === 'agent.emergency_stopped') {
+          const stopped = Boolean(evt.payload.active);
+          setEmergencyStopActive(stopped);
+          if (stopped) {
+            setPendingApproval(null);
+          }
+          void refreshTasks();
+          return;
+        }
+
+        if (
+          evt.event.startsWith('task.') ||
+          evt.event === 'agent.permission_denied' ||
+          evt.event === 'agent.authorization_requested'
+        ) {
+          const evtTaskId = typeof evt.payload.task_id === 'string' ? evt.payload.task_id : null;
+          if (evt.event === 'task.awaiting_approval' && evtTaskId) {
+            const invId =
+              typeof evt.payload.invocation_id === 'string' ? evt.payload.invocation_id : '';
+            if (invId) {
+              const rawDetails =
+                evt.payload.execution_details &&
+                typeof evt.payload.execution_details === 'object' &&
+                !Array.isArray(evt.payload.execution_details)
+                  ? (evt.payload.execution_details as PendingApprovalPrompt['execution_details'])
+                  : null;
+              setPendingApproval({
+                task_id: evtTaskId,
+                invocation_id: invId,
+                tool_name:
+                  typeof evt.payload.tool_name === 'string' ? evt.payload.tool_name : 'tool',
+                target_resource:
+                  typeof evt.payload.target_resource === 'string'
+                    ? evt.payload.target_resource
+                    : '',
+                reason:
+                  typeof evt.payload.reason === 'string'
+                    ? evt.payload.reason
+                    : 'Approval required before execution.',
+                risk_level:
+                  typeof evt.payload.risk_level === 'string' ? evt.payload.risk_level : 'medium',
+                reversible: Boolean(evt.payload.reversible),
+                execution_details: rawDetails,
+              });
+            }
+          }
+
+          if (evt.event === 'task.approval_resolved') {
+            const invId =
+              typeof evt.payload.invocation_id === 'string' ? evt.payload.invocation_id : '';
+            setPendingApproval((prev) =>
+              prev && (!invId || prev.invocation_id === invId) ? null : prev,
+            );
+          }
+
+          if (evt.event === 'task.progress' && evtTaskId) {
+            const progStatus =
+              typeof evt.payload.status === 'string' ? evt.payload.status : '';
+            if (progStatus && progStatus !== 'awaiting_approval') {
+              setPendingApproval((prev) => (prev && prev.task_id === evtTaskId ? null : prev));
+            }
+          }
+
+          if (evt.event === 'task.completed' || evt.event === 'task.cancelled') {
+            setTaskError(null);
+            setPendingApproval((prev) => (prev && prev.task_id === evtTaskId ? null : prev));
+          } else if (evt.event === 'task.failed') {
+            const msg =
+              typeof evt.payload.error_message === 'string'
+                ? evt.payload.error_message
+                : 'Autonomous task failed.';
+            if (evtTaskId && evtTaskId === activeTaskIdRef.current) {
+              setTaskError(msg);
+            }
+            setPendingApproval((prev) => (prev && prev.task_id === evtTaskId ? null : prev));
+          }
+
+          void refreshTasks();
+          if (
+            evtTaskId &&
+            (evtTaskId === activeTaskIdRef.current || evt.event === 'task.created')
+          ) {
+            void loadTaskDetail(evtTaskId);
+          }
+          return;
+        }
 
         if (!evt.event.startsWith('conversation.')) {
           void host.getServiceSnapshot().then((s) => {
@@ -288,7 +426,7 @@ export function App({ host = novaHost }: AppProps) {
       loadedOnceRef.current = false;
       for (const unlisten of unlisteners) unlisten();
     };
-  }, [host, loadInitialM2Data, refreshConversations, runningInTauri]);
+  }, [host, loadInitialM2Data, loadTaskDetail, refreshConversations, refreshTasks, runningInTauri]);
 
   // Search conversations when searchQuery changes
   useEffect(() => {
@@ -482,16 +620,138 @@ export function App({ host = novaHost }: AppProps) {
     }
   }, [host, runningInTauri]);
 
-  // Real M2 Orb State transitions driven by actual application events (no simulated voice).
+  // M3 Autonomous Agent Handlers
+  const handleSubmitTask = useCallback(
+    async (objective: string) => {
+      setSubmittingTask(true);
+      setTaskError(null);
+      try {
+        const res = await host.submitAgentTask({
+          objective,
+          conversationId: activeConvIdRef.current ?? undefined,
+          thinkingEnabled: false,
+        });
+        activeTaskIdRef.current = res.task.id;
+        await refreshTasks();
+        await loadTaskDetail(res.task.id);
+      } catch (err) {
+        setTaskError(formatCommandError(err));
+      } finally {
+        setSubmittingTask(false);
+      }
+    },
+    [host, loadTaskDetail, refreshTasks],
+  );
+
+  const handleSelectTask = useCallback(
+    async (taskId: string) => {
+      setTaskError(null);
+      await loadTaskDetail(taskId);
+    },
+    [loadTaskDetail],
+  );
+
+  const handleCancelTask = useCallback(
+    async (taskId: string) => {
+      try {
+        await host.cancelAgentTask(taskId);
+      } catch (err) {
+        setTaskError(formatCommandError(err));
+      }
+    },
+    [host],
+  );
+
+  const handleResolveApproval = useCallback(
+    async (approved: boolean) => {
+      if (!pendingApproval) return;
+      setResolvingApproval(true);
+      try {
+        await host.resolveTaskApproval({
+          taskId: pendingApproval.task_id,
+          invocationId: pendingApproval.invocation_id,
+          approved,
+        });
+        const tid = pendingApproval.task_id;
+        setPendingApproval(null);
+        await loadTaskDetail(tid);
+      } catch (err) {
+        const msg = formatCommandError(err);
+        setTaskError(msg);
+        if (msg.includes('APPROVAL_NOT_FOUND')) {
+          setPendingApproval(null);
+        }
+      } finally {
+        setResolvingApproval(false);
+      }
+    },
+    [host, loadTaskDetail, pendingApproval],
+  );
+
+  const handleToggleEmergencyStop = useCallback(
+    async (activeFlag: boolean) => {
+      try {
+        const res = await host.emergencyStopAgent(activeFlag);
+        setEmergencyStopActive(res.active);
+        if (res.active) {
+          setPendingApproval(null);
+        }
+        await refreshTasks();
+        if (activeTaskIdRef.current) {
+          await loadTaskDetail(activeTaskIdRef.current);
+        }
+      } catch (err) {
+        setTaskError(formatCommandError(err));
+      }
+    },
+    [host, loadTaskDetail, refreshTasks],
+  );
+
+  const handleAddWorkspaceRoot = useCallback(
+    async (path: string) => {
+      setTaskError(null);
+      try {
+        const res = await host.addWorkspaceRoot(path);
+        setWorkspaceRoots(res.roots);
+      } catch (err) {
+        setTaskError(formatCommandError(err));
+      }
+    },
+    [host],
+  );
+
+  const handleRemoveWorkspaceRoot = useCallback(
+    async (path: string) => {
+      setTaskError(null);
+      try {
+        const res = await host.removeWorkspaceRoot(path);
+        setWorkspaceRoots(res.roots);
+      } catch (err) {
+        setTaskError(formatCommandError(err));
+      }
+    },
+    [host],
+  );
+
+  // Real M3 Orb State transitions driven by actual chat + autonomous agent events.
+  const activeAgentStatus = activeTaskDetail?.task.status ?? null;
   const effectiveOrbState: OrbState =
-    activeSessionId !== null
+    pendingApproval !== null ||
+    activeSessionId !== null ||
+    activeAgentStatus === 'queued' ||
+    activeAgentStatus === 'planning' ||
+    activeAgentStatus === 'awaiting_approval' ||
+    activeAgentStatus === 'verifying'
       ? 'thinking'
-      : chatError ||
-          echoError ||
-          snapshot?.state === 'failed' ||
-          snapshot?.state === 'stopped'
-        ? 'error'
-        : 'idle';
+      : activeAgentStatus === 'executing'
+        ? 'working'
+        : chatError ||
+            echoError ||
+            taskError ||
+            snapshot?.state === 'failed' ||
+            snapshot?.state === 'stopped'
+          ? 'error'
+          : 'idle';
 
   const latestAssistant =
     [...messages].reverse().find((m) => m.role === 'assistant') ?? null;
@@ -530,10 +790,11 @@ export function App({ host = novaHost }: AppProps) {
             <div>
               <div className="flex items-center gap-1.5 text-sm font-semibold tracking-wider text-zinc-100">
                 NOVA
-                <Badge tone="info">M2</Badge>
+                <Badge tone="info">M3</Badge>
               </div>
               <div className="text-[11px] capitalize text-zinc-400">
                 Orb: {effectiveOrbState}
+                {pendingApproval ? ' · approval' : ''}
               </div>
             </div>
           </div>
@@ -565,9 +826,9 @@ export function App({ host = novaHost }: AppProps) {
           <div className="rounded-lg border border-zinc-800/80 bg-zinc-900/50 p-2.5 text-[11px]">
             <div className="font-medium text-zinc-300">Live Orb Mapping</div>
             <div className="mt-1 space-y-0.5 text-zinc-400">
-              <div>Active: Idle · Thinking · Error</div>
+              <div>Active: Idle · Thinking · Working · Error</div>
               <div className="text-zinc-500">
-                Future M3/M4: Listening · Working · Speaking
+                Future M4: Listening · Speaking
               </div>
             </div>
           </div>
@@ -603,6 +864,16 @@ export function App({ host = novaHost }: AppProps) {
             )}
           </div>
         </header>
+
+        {pendingApproval && section !== 'tasks' && (
+          <div className="mb-4">
+            <ApprovalCard
+              approval={pendingApproval}
+              resolving={resolvingApproval}
+              onDecision={handleResolveApproval}
+            />
+          </div>
+        )}
 
         {section === 'chat' && (
           <ChatPanel
@@ -643,10 +914,23 @@ export function App({ host = novaHost }: AppProps) {
         )}
 
         {section === 'tasks' && (
-          <PlaceholderSection
-            title="Tasks & Operator Execution"
-            milestone="M3"
-            description="Bounded task state machine, permission approval cards, cancellation, and action receipts will be implemented in M3."
+          <TasksPanel
+            tasks={tasks}
+            activeTaskDetail={activeTaskDetail}
+            workspaceRoots={workspaceRoots}
+            tools={tools}
+            pendingApproval={pendingApproval}
+            emergencyStopActive={emergencyStopActive}
+            submittingTask={submittingTask}
+            resolvingApproval={resolvingApproval}
+            taskError={taskError}
+            onSubmitTask={handleSubmitTask}
+            onSelectTask={handleSelectTask}
+            onCancelTask={handleCancelTask}
+            onResolveApproval={handleResolveApproval}
+            onToggleEmergencyStop={handleToggleEmergencyStop}
+            onAddRoot={handleAddWorkspaceRoot}
+            onRemoveRoot={handleRemoveWorkspaceRoot}
           />
         )}
 
